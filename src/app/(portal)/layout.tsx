@@ -27,6 +27,7 @@ import SearchModal from '@/components/SearchModal';
 import TourController from '@/components/tour/TourController';
 import SectionHelpButton from '@/components/tour/SectionHelpButton';
 import SupportWidget from '@/components/support/SupportWidget';
+import BuilderPanel from '@/components/builder/BuilderPanel';
 import RecentItems from '@/components/RecentItems';
 import NotificationBell from '@/components/NotificationBell';
 import ThemeToggle from '@/components/ThemeToggle';
@@ -124,6 +125,7 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
           provider so the tour can route through the unsaved-changes guard. */}
       <TourController />
       <SupportWidget />
+      <BuilderPanel />
     </UnsavedChangesProvider>
   );
 }

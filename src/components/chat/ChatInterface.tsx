@@ -22,9 +22,9 @@
 
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Send, RotateCcw, Sparkles, LucideIcon } from 'lucide-react';
+import { Send, RotateCcw, Sparkles, Zap, LucideIcon } from 'lucide-react';
 import { useAppStore } from '@/lib/store';
-import type { ChatMessage } from '@/lib/types';
+import type { ChatMessage, ToolTrace } from '@/lib/types';
 import { DraftRestoreBar } from '@/components/DraftRestoreBar';
 import ChatMessageComponent from './ChatMessage';
 
@@ -35,6 +35,19 @@ interface QuickAction {
 }
 
 const CHAT_SESSION_KEY = 'recivis:session:chat';
+
+/** How a message reached the assistant — kept in the action log. */
+type InputVia = 'typed' | 'button' | 'form' | 'script';
+
+/** A saved prompt the AI Builder wrote, offered as a one-click action. */
+interface SavedScript {
+  id: number;
+  title: string;
+  content: string;
+}
+
+/** Tells the chat to re-read saved scripts after the AI Builder changes them. */
+export const SCRIPTS_CHANGED_EVENT = 'recivis-scripts-changed';
 
 interface StoredTranscript {
   savedAt: number;
@@ -105,6 +118,21 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const hasInitialized = useRef(false);
+  // Groups one conversation's rows in the action log. Replaced on reset.
+  const conversationId = useRef<string>(crypto.randomUUID());
+  const [scripts, setScripts] = useState<SavedScript[]>([]);
+
+  useEffect(() => {
+    const load = () => {
+      fetch('/api/assistant-builder')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => { if (Array.isArray(data?.scripts)) setScripts(data.scripts); })
+        .catch(() => {});
+    };
+    load();
+    window.addEventListener(SCRIPTS_CHANGED_EVENT, load);
+    return () => window.removeEventListener(SCRIPTS_CHANGED_EVENT, load);
+  }, []);
 
   // Read once, at mount, in the initialiser — never applied to the conversation
   // on its own. Until the user answers, this holds the restore prompt.
@@ -158,7 +186,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     clearStoredTranscript();
   };
 
-  const sendMessage = useCallback(async (content: string) => {
+  const sendMessage = useCallback(async (content: string, via: InputVia = 'typed') => {
     if (!content.trim() || isLoading) return;
 
     const userMessage: ChatMessage = {
@@ -189,7 +217,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
           content: m.apiContent || m.content,
         }));
 
-      await fetchSSE('/api/chat', { messages: apiMessages, user }, assistantId);
+      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via }, assistantId);
     } catch (error) {
       updateMessage(assistantId, {
         content: `Something went wrong: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`,
@@ -207,7 +235,9 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     if (!file) return;
 
     // Check if response contains a newly created invoice link
-    const invoiceMatch = responseContent.match(/\/Invoices\/(\d+)/);
+    // The assistant links to the portal (/orders/{id}) now; the CRM shape is
+    // kept for older replies.
+    const invoiceMatch = responseContent.match(/\/orders\/(\d+)/i) || responseContent.match(/\/Invoices\/(\d+)/);
     if (!invoiceMatch) return;
 
     const invoiceId = invoiceMatch[1];
@@ -258,6 +288,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const trace: ToolTrace[] = [];
 
     while (true) {
       const { done, value } = await reader.read();
@@ -274,10 +305,13 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
 
           if (event.type === 'status') {
             setStatusMessage(event.message);
+          } else if (event.type === 'tool') {
+            trace.push(event.call);
           } else if (event.type === 'done') {
             updateMessage(assistantId, {
               content: event.content,
               isStreaming: false,
+              trace,
             });
             setStatusMessage('');
             // Auto-attach pending PO file if invoice was just created
@@ -286,6 +320,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
             updateMessage(assistantId, {
               content: `Error: ${event.error}`,
               isStreaming: false,
+              trace,
             });
             setStatusMessage('');
           }
@@ -360,7 +395,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
         { role: 'user', content: poMessage },
       ].filter((m) => m.role !== 'system');
 
-      await fetchSSE('/api/chat', { messages: apiMessages, user }, assistantId);
+      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via: 'po-upload' }, assistantId);
     } catch (error) {
       updateMessage(assistantId, {
         content: `Failed to process the file: ${error instanceof Error ? error.message : 'Unknown error'}. You can paste the PO details as text instead.`,
@@ -376,7 +411,9 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (detail && typeof detail === 'string') {
-        sendMessage(detail);
+        sendMessage(detail, 'button');
+      } else if (detail && typeof detail.text === 'string') {
+        sendMessage(detail.text, detail.via === 'form' ? 'form' : 'button');
       }
     };
     window.addEventListener('recivis-send-message', handler);
@@ -399,6 +436,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     clearStoredTranscript();
     setPendingTranscript(null);
     hasInitialized.current = false;
+    conversationId.current = crypto.randomUUID();
   };
 
   // Show quick actions only when there's just the initial greeting (1 message, from assistant)
@@ -442,7 +480,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
                 {quickActions.map((action) => (
                   <button
                     key={action.label}
-                    onClick={() => sendMessage(action.message)}
+                    onClick={() => sendMessage(action.message, 'button')}
                     className="flex items-center gap-2.5 px-5 py-3 bg-surface-raised border-2 border-border-subtle rounded-xl hover:border-csa-accent hover:bg-csa-accent/10 text-text-secondary hover:text-csa-accent transition-all duration-150 group"
                   >
                     <action.icon size={18} className="text-text-muted group-hover:text-csa-accent transition-colors" />
@@ -493,6 +531,23 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
       {/* Input area */}
       <div className="border-t-4 border-border bg-csa-dark px-6 py-4">
         <div className="max-w-5xl mx-auto">
+          {/* Saved scripts — prompts the AI Builder wrote for things done often. */}
+          {scripts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              {scripts.map((script) => (
+                <button
+                  key={script.id}
+                  onClick={() => sendMessage(script.content, 'script')}
+                  disabled={isLoading}
+                  title={script.content}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-text-secondary bg-surface border border-border-subtle rounded-lg hover:border-csa-accent hover:text-csa-accent transition-colors disabled:opacity-40 cursor-pointer"
+                >
+                  <Zap size={12} />
+                  {script.title}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex items-end gap-3">
             <div className="flex-1 relative bg-surface border-2 border-border-subtle focus-within:border-csa-accent transition-colors rounded-xl">
               <textarea

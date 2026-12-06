@@ -349,6 +349,48 @@ export async function initDB() {
       ALTER TABLE resellers ADD COLUMN IF NOT EXISTS perm_use_order_assistant BOOLEAN;
       ALTER TABLE resellers ADD COLUMN IF NOT EXISTS perm_view_orders BOOLEAN;
       ALTER TABLE resellers ADD COLUMN IF NOT EXISTS perm_view_coupons BOOLEAN;
+
+      -- ============================================================
+      -- ASSISTANT KNOWLEDGE — what the AI Builder has taught the Order
+      -- Assistant. 'knowledge' rows are appended to the assistant's system
+      -- prompt on every request, so a correction takes effect on the next
+      -- message without a deploy. 'script' rows are saved prompts offered
+      -- as one-click actions in the assistant.
+      -- ============================================================
+      CREATE TABLE IF NOT EXISTS assistant_knowledge (
+        id SERIAL PRIMARY KEY,
+        kind VARCHAR(20) NOT NULL DEFAULT 'knowledge',
+        title VARCHAR(200) NOT NULL,
+        content TEXT NOT NULL,
+        enabled BOOLEAN DEFAULT true,
+        created_by VARCHAR(255),
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      );
+
+      -- ============================================================
+      -- ASSISTANT EVENTS — everything the Order Assistant and the AI
+      -- Builder do, kept for long-term analysis of what is commonly asked
+      -- for and where it goes wrong. No foreign key to users: the row has
+      -- to outlive the account, and logging must never fail a request.
+      -- ============================================================
+      CREATE TABLE IF NOT EXISTS assistant_events (
+        id BIGSERIAL PRIMARY KEY,
+        conversation_id VARCHAR(64),
+        user_email VARCHAR(255),
+        reseller_id VARCHAR(50),
+        source VARCHAR(20) NOT NULL,
+        kind VARCHAR(40) NOT NULL,
+        name VARCHAR(100),
+        detail JSONB,
+        ok BOOLEAN,
+        duration_ms INTEGER,
+        created_at TIMESTAMP DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_assistant_events_created ON assistant_events(created_at);
+      CREATE INDEX IF NOT EXISTS idx_assistant_events_kind ON assistant_events(kind, name);
+      CREATE INDEX IF NOT EXISTS idx_assistant_events_conversation ON assistant_events(conversation_id);
     `);
     dbInitialized = true;
   } finally {

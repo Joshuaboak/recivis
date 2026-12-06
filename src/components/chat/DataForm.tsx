@@ -32,14 +32,17 @@ interface FormField {
   key: string;
   defaultValue: string;
   placeholder?: string;
-  type: 'text' | 'email' | 'country';
+  type: 'text' | 'email' | 'country' | 'number' | 'date' | 'select';
   required: boolean;
+  /** The values a `select` field offers. */
+  options?: string[];
 }
 
 interface DataFormProps {
   fields: FormField[];
   onSubmit: (values: string) => void;
   disabled?: boolean;
+  submitLabel?: string;
 }
 
 function CountryInput({ value, onChange, disabled, placeholder }: {
@@ -90,7 +93,7 @@ function CountryInput({ value, onChange, disabled, placeholder }: {
   );
 }
 
-export default function DataForm({ fields, onSubmit, disabled }: DataFormProps) {
+export default function DataForm({ fields, onSubmit, disabled, submitLabel }: DataFormProps) {
   const [values, setValues] = useState<Record<string, string>>(
     Object.fromEntries(fields.map((f) => [f.key, f.defaultValue]))
   );
@@ -123,13 +126,25 @@ export default function DataForm({ fields, onSubmit, disabled }: DataFormProps) 
                 disabled={disabled}
                 placeholder={field.placeholder}
               />
-            ) : (
-              <input
-                type={field.type === 'email' ? 'email' : 'text'}
+            ) : field.type === 'select' ? (
+              <select
                 value={values[field.key]}
                 onChange={(e) => updateValue(field.key, e.target.value)}
                 disabled={disabled}
-                placeholder={field.placeholder || ''}
+                className="flex-1 bg-csa-dark border-2 border-border-subtle rounded-xl px-3 py-2.5 text-sm text-text-primary outline-none focus:border-csa-accent transition-colors disabled:opacity-50"
+              >
+                <option value="">Select...</option>
+                {(field.options || []).map((option) => (
+                  <option key={option} value={option}>{option}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type={field.type === 'email' ? 'email' : field.type === 'number' ? 'number' : 'text'}
+                value={values[field.key]}
+                onChange={(e) => updateValue(field.key, e.target.value)}
+                disabled={disabled}
+                placeholder={field.placeholder || (field.type === 'date' ? 'DD/MM/YYYY' : '')}
                 className="flex-1 bg-csa-dark border-2 border-border-subtle rounded-xl px-3 py-2.5 text-sm text-text-primary outline-none focus:border-csa-accent transition-colors disabled:opacity-50 placeholder-text-muted/40"
               />
             )}
@@ -144,7 +159,7 @@ export default function DataForm({ fields, onSubmit, disabled }: DataFormProps) 
           className="flex items-center gap-2 px-5 py-2.5 bg-csa-accent text-white text-sm font-semibold rounded-xl hover:bg-csa-primary transition-colors disabled:opacity-40 cursor-pointer"
         >
           <Send size={14} />
-          Submit
+          {submitLabel || 'Submit'}
         </button>
       </div>
     </div>

@@ -8,6 +8,7 @@ import LineItemForm from './LineItemForm';
 import DataForm, { parseFieldList } from './DataForm';
 import POAttachment from './POAttachment';
 import { GuardedLink } from '@/components/GuardedLink';
+import { splitUiBlocks, hasUiControls, type UiSpec } from '@/lib/chat-ui';
 
 /**
  * The order id in a message, when that message is one the PO drop zone belongs
@@ -197,7 +198,59 @@ function looksLikeOptions(items: string[]): boolean {
   return true;
 }
 
-function renderMarkdown(content: string, onOptionClick?: (text: string) => void) {
+/**
+ * What the chat drew for a reply, in words — for the AI Builder, which cannot
+ * see the screen. "stated" controls came from a ui block the assistant wrote;
+ * "guessed" ones were inferred from its prose, which is where the wrong control
+ * comes from. Mirrors the rendering below; change them together.
+ */
+export function describeRender(content: string): string[] {
+  const parts = splitUiBlocks(content);
+  const drawn: string[] = [];
+
+  for (const part of parts) {
+    if (part.kind === 'invalid') drawn.push(`ui block ignored (${part.reason})`);
+    if (part.kind !== 'ui') continue;
+    const spec = part.spec;
+    if (spec.type === 'choice') drawn.push(`stated: ${spec.options.length} choice buttons`);
+    else if (spec.type === 'form') drawn.push(`stated: form (${spec.fields.map((f) => `${f.label}:${f.type}`).join(', ')})`);
+    else if (spec.type === 'confirm') drawn.push(`stated: confirm buttons (${spec.yes} / ${spec.no})`);
+    else drawn.push('stated: line item form');
+  }
+
+  if (!hasUiControls(parts)) {
+    const lines = content.split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      if (!lines[i].match(/^\d+\.\s/)) { i++; continue; }
+      const items: string[] = [];
+      while (i < lines.length && lines[i].match(/^\d+\.\s/)) {
+        items.push(lines[i].replace(/^\d+\.\s/, ''));
+        i++;
+      }
+      if (parseFieldList(items)) drawn.push(`guessed: numbered list of ${items.length} drawn as a form of text boxes`);
+      else if (looksLikeOptions(items)) drawn.push(`guessed: numbered list of ${items.length} drawn as buttons`);
+      else drawn.push(`guessed: numbered list of ${items.length} drawn as plain text`);
+    }
+    if (detectLineItemPrompt(content)) drawn.push('guessed: line item form (quantity, dates, price)');
+    const prompt = detectPromptType(content);
+    if (prompt) drawn.push(`guessed: ${prompt} buttons from the closing sentence`);
+  }
+
+  if (detectInvoiceForAttachment(content)) drawn.push('PO attachment drop zone');
+  return drawn.length > 0 ? drawn : ['text only, no controls'];
+}
+
+/**
+ * `guess` turns numbered lists into forms or buttons by reading them. It is
+ * off for a reply that states its own controls.
+ */
+function renderMarkdown(
+  content: string,
+  onOptionClick?: (text: string) => void,
+  guess = true,
+  onFormSubmit = onOptionClick
+) {
   const lines = content.split('\n');
   const elements: React.ReactElement[] = [];
   let i = 0;
@@ -287,17 +340,17 @@ function renderMarkdown(content: string, onOptionClick?: (text: string) => void)
       }
 
       // Check if it's a data collection form (field labels)
-      const formFields = onOptionClick ? parseFieldList(listItems) : null;
-      if (formFields && onOptionClick) {
+      const formFields = guess && onFormSubmit ? parseFieldList(listItems) : null;
+      if (formFields && onFormSubmit) {
         // Render as editable form
         elements.push(
           <DataForm
             key={key++}
             fields={formFields}
-            onSubmit={onOptionClick}
+            onSubmit={onFormSubmit}
           />
         );
-      } else if (looksLikeOptions(listItems) && onOptionClick) {
+      } else if (guess && looksLikeOptions(listItems) && onOptionClick) {
         // Render as clickable buttons
         elements.push(
           <div key={key++} className="flex flex-wrap gap-2 my-3">
@@ -512,11 +565,83 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
 
   if (isStreaming) return null;
 
-  const handleOptionClick = (text: string) => {
+  // `via` records how the answer was given, so the action log can tell a
+  // clicked option from a filled form from something typed.
+  const send = (text: string, via: 'button' | 'form') => {
     if (isLoading) return;
-    // Simulate clicking an option — send it as a user message
-    const event = new CustomEvent('recivis-send-message', { detail: text });
-    window.dispatchEvent(event);
+    window.dispatchEvent(new CustomEvent('recivis-send-message', { detail: { text, via } }));
+  };
+  const handleOptionClick = (text: string) => send(text, 'button');
+  const handleFormSubmit = (text: string) => send(text, 'form');
+
+  const parts = splitUiBlocks(message.content);
+  // A reply that states its controls is drawn from them alone.
+  const explicit = hasUiControls(parts);
+
+  const renderControl = (spec: UiSpec, key: number) => {
+    switch (spec.type) {
+      case 'choice':
+        return (
+          <div key={key} className="flex flex-wrap gap-2 my-3">
+            {spec.options.map((option, oi) => (
+              <button
+                key={oi}
+                onClick={() => handleOptionClick(option)}
+                className="px-4 py-2.5 text-sm font-semibold text-left bg-surface-raised border border-border-subtle rounded-xl hover:border-csa-accent hover:bg-csa-accent/10 text-text-secondary hover:text-csa-accent transition-all duration-150 cursor-pointer"
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+        );
+      case 'form':
+        return (
+          <DataForm
+            key={key}
+            fields={spec.fields.map((field, fi) => ({
+              label: field.label,
+              cleanLabel: field.label,
+              key: `field_${fi}`,
+              defaultValue: field.value,
+              placeholder: field.placeholder,
+              type: field.type,
+              required: field.required,
+              options: field.options,
+            }))}
+            onSubmit={handleFormSubmit}
+            disabled={isLoading}
+            submitLabel={spec.submit}
+          />
+        );
+      case 'confirm':
+        return (
+          <div key={key} className="flex gap-3 mt-4">
+            <button
+              onClick={() => handleOptionClick(spec.yesMessage)}
+              className="flex items-center gap-2 px-5 py-2.5 bg-success/15 border-2 border-success/30 rounded-xl text-success text-sm font-semibold hover:bg-success/25 hover:border-success/50 transition-all cursor-pointer"
+            >
+              <CheckCircle size={16} />
+              {spec.yes}
+            </button>
+            <button
+              onClick={() => handleOptionClick(spec.noMessage)}
+              className="flex items-center gap-2 px-5 py-2.5 bg-surface-raised border-2 border-border-subtle rounded-xl text-text-secondary text-sm font-semibold hover:border-csa-accent hover:text-csa-accent transition-all cursor-pointer"
+            >
+              <X size={16} />
+              {spec.no}
+            </button>
+          </div>
+        );
+      case 'line_item':
+        return (
+          <LineItemForm
+            key={key}
+            defaults={spec}
+            onSubmit={handleFormSubmit}
+            disabled={isLoading}
+          />
+        );
+    }
   };
 
   return (
@@ -551,25 +676,33 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
           <p className="text-sm text-text-primary">{message.content}</p>
         ) : (
           <div className="space-y-1">
-            {renderMarkdown(message.content, handleOptionClick)}
+            {parts.map((part, pi) =>
+              part.kind === 'text' ? (
+                <div key={pi} className="space-y-1">
+                  {renderMarkdown(part.text, handleOptionClick, !explicit, handleFormSubmit)}
+                </div>
+              ) : part.kind === 'ui' ? (
+                renderControl(part.spec, pi)
+              ) : null
+            )}
           </div>
         )}
 
         {/* Line item form — shown when Claude asks for quantity/dates/price */}
-        {!isUser && !isLoading && (() => {
+        {!isUser && !isLoading && !explicit && (() => {
           const lineItemDefaults = detectLineItemPrompt(message.content);
           if (!lineItemDefaults) return null;
           return (
             <LineItemForm
               defaults={lineItemDefaults}
-              onSubmit={handleOptionClick}
+              onSubmit={handleFormSubmit}
               disabled={isLoading}
             />
           );
         })()}
 
         {/* Action buttons — shown when Claude asks yes/no or confirmation questions */}
-        {!isUser && !isLoading && (() => {
+        {!isUser && !isLoading && !explicit && (() => {
           const promptType = detectPromptType(message.content);
           const buttons = getPromptButtons(promptType);
           if (!buttons) return null;

@@ -111,6 +111,18 @@ export interface ChatMessage {
   timestamp: Date;
   components?: MessageComponent[];
   isStreaming?: boolean;
+  /** The tool calls made to produce this reply, for the AI Builder to inspect. */
+  trace?: ToolTrace[];
+}
+
+/** One tool call behind an assistant reply. */
+export interface ToolTrace {
+  name: string;
+  args: string;
+  ok: boolean;
+  /** Present when the call failed or was refused. */
+  error?: string;
+  ms: number;
 }
 
 /** Rich components embedded in assistant messages (tables, invoice previews, etc). */

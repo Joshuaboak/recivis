@@ -13,6 +13,7 @@ import {
   recordIsVisible,
   visibleAccountIds,
 } from '@/lib/record-access';
+import { getKnowledgePrompt, logEvent } from '@/lib/assistant-store';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -318,7 +319,13 @@ export async function POST(request: NextRequest) {
       }
 
       try {
-        const { messages } = await request.json();
+        const { messages, conversationId: rawConversationId, via } = await request.json();
+        const conversationId = typeof rawConversationId === 'string' ? rawConversationId : null;
+        /** One row in the action log for this conversation. */
+        const record = (
+          kind: string,
+          extra: { name?: string; detail?: Record<string, unknown>; ok?: boolean; durationMs?: number } = {}
+        ) => logEvent({ conversationId, user: authUser, source: 'assistant', kind, ...extra });
 
         const lastUserMsg = messages.filter((m: { role: string }) => m.role === 'user').pop();
         const userInput = typeof lastUserMsg?.content === 'string'
@@ -329,6 +336,13 @@ export async function POST(request: NextRequest) {
           userInput,
           messageCount: messages.length,
           role: authUser.role,
+        });
+        record('user_message', {
+          detail: {
+            text: typeof lastUserMsg?.content === 'string' ? lastUserMsg.content.slice(0, 500) : '[multimodal]',
+            via: typeof via === 'string' ? via.slice(0, 20) : 'typed',
+            messageCount: messages.length,
+          },
         });
 
         const apiKey = process.env.OPENROUTER_API_KEY;
@@ -345,7 +359,9 @@ export async function POST(request: NextRequest) {
 
         const systemMessage = {
           role: 'system',
-          content: getSystemPrompt() + userContext,
+          // Taught corrections sit after the built-in prompt and before the
+          // user context, so they refine the one without displacing the other.
+          content: getSystemPrompt() + (await getKnowledgePrompt()) + userContext,
         };
 
         const conversationMessages = [systemMessage, ...messages];
@@ -380,6 +396,7 @@ export async function POST(request: NextRequest) {
           if (!response.ok) {
             const errText = await response.text();
             log('error', 'ai', `OpenRouter error ${response.status}`, { error: errText.slice(0, 300) }, aiDuration);
+            record('error', { name: 'openrouter', detail: { status: response.status, error: errText.slice(0, 300) }, ok: false, durationMs: aiDuration });
             sendEvent('error', { error: `AI service error: ${response.status}` });
             controller.close();
             return;
@@ -414,6 +431,11 @@ export async function POST(request: NextRequest) {
               responseLength: assistantMessage.content?.length || 0,
             }, Date.now() - requestStart);
 
+            record('assistant_message', {
+              detail: { text: (assistantMessage.content || '').slice(0, 2000), iterations: iteration },
+              ok: true,
+              durationMs: Date.now() - requestStart,
+            });
             sendEvent('done', { content: assistantMessage.content || '' });
             controller.close();
             return;
@@ -442,6 +464,19 @@ export async function POST(request: NextRequest) {
 
               const toolStart = Date.now();
               let result: unknown;
+              const toolName = toolCall.function.name;
+              const argsText = JSON.stringify(args);
+              /** Shown to the AI Builder live, and kept in the action log. */
+              const report = (ok: boolean, error?: string) => {
+                const ms = Date.now() - toolStart;
+                sendEvent('tool', { call: { name: toolName, args: argsText.slice(0, 600), ok, error, ms } });
+                record('tool_call', {
+                  name: toolName,
+                  detail: { module: args.module ?? args.parent_module ?? null, args: argsText.slice(0, 2000), error },
+                  ok,
+                  durationMs: ms,
+                });
+              };
 
               log('info', 'tool', `Calling ${toolCall.function.name}`, {
                 args: JSON.stringify(args).slice(0, 1000),
@@ -452,6 +487,7 @@ export async function POST(request: NextRequest) {
                 const rbacError = await enforceToolRBAC(authUser, toolCall.function.name, args);
                 if (rbacError) {
                   log('warn', 'tool', `RBAC blocked: ${toolCall.function.name}`, { reason: rbacError });
+                  report(false, `Refused: ${rbacError}`);
                   return {
                     role: 'tool' as const,
                     tool_call_id: toolCall.id,
@@ -488,6 +524,9 @@ export async function POST(request: NextRequest) {
                 }
               }
 
+              const failure = (result as { error?: unknown } | null)?.error;
+              report(!failure, failure ? String(failure).slice(0, 300) : undefined);
+
               // Post-execution: drop records belonging to other partners.
               // No allowedResellerIds guard here — a non-admin scoped to
               // nothing is refused upstream, and skipping the filter for one
@@ -510,6 +549,7 @@ export async function POST(request: NextRequest) {
         }
 
         log('warn', 'api', 'Hit max iterations', { iterations: iteration }, Date.now() - requestStart);
+        record('error', { name: 'max_iterations', detail: { iterations: iteration }, ok: false });
         sendEvent('done', {
           content: 'Reached the maximum number of operations. Please try again.',
         });
