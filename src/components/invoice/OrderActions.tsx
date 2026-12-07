@@ -146,9 +146,56 @@ export default function OrderActions({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Built before the status check below, because a successful Process Order
+  // moves the order out of Draft/Sent. The refresh that follows used to hit
+  // that early return and take this popup away a moment after it appeared.
+  // It stays until it is closed: the X, Done, Escape, or a click outside.
+  const successModal = (
+    <AnimatePresence>
+      {successPopup && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto py-8">
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setSuccessPopup(null)} />
+          <motion.div
+            initial={{ opacity: 0, scale: 0.9, y: 20 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.9, y: 20 }}
+            className="relative my-auto bg-csa-dark border border-success/30 rounded-2xl shadow-2xl w-full max-w-sm mx-4 max-h-[calc(100vh-4rem)] overflow-y-auto"
+          >
+            <button
+              onClick={() => setSuccessPopup(null)}
+              aria-label="Close"
+              className="absolute top-3 right-3 w-7 h-7 flex items-center justify-center text-text-muted hover:text-text-primary rounded-lg transition-colors cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+            <div className="flex flex-col items-center text-center px-6 py-8">
+              <motion.div
+                initial={{ scale: 0 }}
+                animate={{ scale: 1 }}
+                transition={{ type: 'spring', stiffness: 200, damping: 15, delay: 0.1 }}
+              >
+                <CheckCircle2 size={56} className="text-success mb-4" />
+              </motion.div>
+              <h2 className="text-xl font-bold text-text-primary mb-2">{successPopup.title}</h2>
+              <p className="text-sm text-text-secondary leading-relaxed">{successPopup.message}</p>
+            </div>
+            <div className="flex items-center justify-center px-6 pb-6">
+              <button
+                onClick={() => setSuccessPopup(null)}
+                className="px-6 py-2.5 text-xs font-semibold text-white bg-success rounded-xl cursor-pointer hover:bg-success/90 transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+
   // Only show on Draft or Sent invoices. An approved order is finished with,
   // and nothing here applies to it.
-  if (status !== 'Draft' && status !== 'Sent') return null;
+  if (status !== 'Draft' && status !== 'Sent') return successModal;
 
   /**
    * Which buttons this partner and this user can actually reach.
@@ -439,40 +486,7 @@ export default function OrderActions({
         )}
       </AnimatePresence>
 
-      {/* Payment Success Popup */}
-      <AnimatePresence>
-        {successPopup && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto py-8">
-            <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setSuccessPopup(null)} />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative my-auto bg-csa-dark border border-success/30 rounded-2xl shadow-2xl w-full max-w-sm mx-4 max-h-[calc(100vh-4rem)] overflow-y-auto"
-            >
-              <div className="flex flex-col items-center text-center px-6 py-8">
-                <motion.div
-                  initial={{ scale: 0 }}
-                  animate={{ scale: 1 }}
-                  transition={{ type: 'spring', stiffness: 200, damping: 15, delay: 0.1 }}
-                >
-                  <CheckCircle2 size={56} className="text-success mb-4" />
-                </motion.div>
-                <h2 className="text-xl font-bold text-text-primary mb-2">{successPopup.title}</h2>
-                <p className="text-sm text-text-secondary leading-relaxed">{successPopup.message}</p>
-              </div>
-              <div className="flex items-center justify-center px-6 pb-6">
-                <button
-                  onClick={() => setSuccessPopup(null)}
-                  className="px-6 py-2.5 text-xs font-semibold text-white bg-success rounded-xl cursor-pointer hover:bg-success/90 transition-colors"
-                >
-                  Done
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {successModal}
     </>
   );
 }
