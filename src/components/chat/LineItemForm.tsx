@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Send, Hash, Calendar, DollarSign, X, Plus, FileCheck } from 'lucide-react';
+import { Send, Hash, Calendar, DollarSign, X, FileCheck } from 'lucide-react';
 
 interface LineItemFormProps {
   defaults: {
@@ -39,25 +39,17 @@ export default function LineItemForm({ defaults, onSubmit, disabled }: LineItemF
     setSubmitted(true);
   };
 
+  // What was sent, read-only. This used to be "Create Order" and "Add Line
+  // Item" buttons, which stayed live under an old message and could create the
+  // order from dates the conversation had since moved on from. The assistant's
+  // next reply carries those choices now, on the summary they apply to.
   if (submitted) {
     return (
-      <div className="mt-4 flex gap-3">
-        <button
-          onClick={() => onSubmit('Create the invoice')}
-          disabled={disabled}
-          className="flex items-center gap-2 px-5 py-2.5 bg-success/15 border-2 border-success/30 rounded-xl text-success text-sm font-semibold hover:bg-success/25 hover:border-success/50 transition-all cursor-pointer"
-        >
-          <FileCheck size={16} />
-          Create Order
-        </button>
-        <button
-          onClick={() => onSubmit('Add another line item')}
-          disabled={disabled}
-          className="flex items-center gap-2 px-5 py-2.5 bg-surface-raised border-2 border-border-subtle rounded-xl text-text-secondary text-sm font-semibold hover:border-csa-accent hover:text-csa-accent transition-all cursor-pointer"
-        >
-          <Plus size={16} />
-          Add Line Item
-        </button>
+      <div className="mt-4 flex items-center gap-3 px-4 py-3 bg-surface border-2 border-border-subtle rounded-xl text-sm text-text-secondary">
+        <FileCheck size={16} className="text-success flex-shrink-0" />
+        <span>
+          Quantity {quantity} · {startDate} to {endDate} · {defaults.currency}{price}
+        </span>
       </div>
     );
   }
@@ -65,16 +57,18 @@ export default function LineItemForm({ defaults, onSubmit, disabled }: LineItemF
   return (
     <div className="mt-4 bg-surface border-2 border-border-subtle rounded-2xl p-5 space-y-4 relative">
       {/* Remove button */}
-      <button
-        onClick={() => {
-          setDismissed(true);
-          onSubmit('Skip this line item');
-        }}
-        className="absolute top-3 right-3 w-7 h-7 flex items-center justify-center text-text-muted hover:text-error hover:bg-error/10 rounded-lg transition-colors cursor-pointer"
-        title="Remove line item"
-      >
-        <X size={16} />
-      </button>
+      {!disabled && (
+        <button
+          onClick={() => {
+            setDismissed(true);
+            onSubmit('Skip this line item');
+          }}
+          className="absolute top-3 right-3 w-7 h-7 flex items-center justify-center text-text-muted hover:text-error hover:bg-error/10 rounded-lg transition-colors cursor-pointer"
+          title="Remove line item"
+        >
+          <X size={16} />
+        </button>
+      )}
 
       <div className="grid grid-cols-2 gap-4">
         {/* Quantity */}

@@ -309,8 +309,16 @@ entry that tries. Record code problems with log_issue.
 
 ## How the chat draws controls
 The assistant states controls in a fenced \`\`\`ui block: choice (buttons), confirm
-(two buttons), form (fields: text, email, country, number, date, select) and
-line_item. A reply with a valid block gets exactly those controls. A reply with
+(two buttons), form (fields: text, email, country, number, date, select),
+line_item, and link_button (one large button that opens a portal page:
+{"type":"link_button","label":"Open order","href":"/orders/{id}"}; a choice
+option may also be {"label","href"}). A link may only be /orders/{id},
+/accounts/{id}, /leads/{id}, /assets or /orders. Controls work only on the
+latest reply: once anything is said after a message, its buttons and forms are
+switched off, and the server refuses a click from an earlier message. A
+line_item form has no "Create Order" of its own and a confirm in the same
+message as a line_item is not drawn, so the confirm belongs in the reply after
+the line is submitted. A reply with a valid block gets exactly those controls. A reply with
 none falls back to guessing from its prose — numbered lists become a form of
 text boxes if half the items mention words like name, account, contact, email
 or country, otherwise buttons if there are 2 to 6 short items; closing phrases
@@ -366,6 +374,81 @@ function messageText(content: unknown): string {
       : ''))
     .join('')
     .trim();
+}
+
+/** A model turn that can be used, or what went wrong with it — for the log, not the user. */
+type ModelTurn =
+  | { message: { content?: unknown; tool_calls?: unknown[] }; reply: string }
+  | { failure: string; detail: Record<string, unknown> };
+
+/**
+ * One call to the model. Everything that leaves the Builder with nothing to
+ * show or do counts as a failure: the request not completing, an error status,
+ * an error in the body, no message, and a message with neither text nor a tool
+ * call. The detail kept is what is needed to tell those apart afterwards.
+ */
+async function askModel(
+  apiKey: string,
+  messages: Array<Record<string, unknown>>,
+  review: boolean
+): Promise<ModelTurn> {
+  let response: Response;
+  try {
+    response = await fetch(OPENROUTER_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://recivis.up.railway.app',
+        'X-Title': 'ReCivis AI Builder',
+      },
+      body: JSON.stringify({
+        model: BUILDER_MODEL,
+        messages,
+        // No max_tokens: the model's own limit applies. A cap here cut
+        // replies off before any text was written.
+        // A review only reads. Giving it no tools is what guarantees that.
+        ...(review ? {} : { tools: TOOLS }),
+      }),
+    });
+  } catch (error) {
+    return { failure: 'request_failed', detail: { error: error instanceof Error ? error.message : String(error) } };
+  }
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    return { failure: `http_${response.status}`, detail: { status: response.status, error: body.slice(0, 500) } };
+  }
+
+  let data: Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+  try {
+    data = await response.json();
+  } catch (error) {
+    return { failure: 'unreadable_response', detail: { error: error instanceof Error ? error.message : String(error) } };
+  }
+
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+  const upstreamError = data?.error?.message || choice?.error?.message;
+  const detail = {
+    error: upstreamError ? String(upstreamError).slice(0, 500) : undefined,
+    finish: choice?.finish_reason,
+    nativeFinish: choice?.native_finish_reason,
+    usage: data?.usage,
+    model: data?.model,
+    // Thinking that used the whole turn leaves reasoning and no content.
+    hadReasoning: Boolean(message?.reasoning),
+    refusal: message?.refusal || undefined,
+  };
+
+  if (upstreamError) return { failure: 'upstream_error', detail };
+  if (!message) return { failure: 'no_message', detail };
+
+  const reply = messageText(message.content);
+  if (!reply && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) {
+    return { failure: 'empty_reply', detail };
+  }
+  return { message, reply };
 }
 
 /** What a tool call is doing, in words the window can show as it happens. */
@@ -479,62 +562,41 @@ export async function POST(request: NextRequest) {
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           step(round === 0 ? 'Thinking' : 'Working out the next step');
 
-          const response = await fetch(OPENROUTER_URL, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://recivis.up.railway.app',
-              'X-Title': 'ReCivis AI Builder',
-            },
-            body: JSON.stringify({
-              model: BUILDER_MODEL,
-              messages,
-              // No max_tokens: the model's own limit applies. A cap here cut
-              // replies off before any text was written.
-              // A review only reads. Giving it no tools is what guarantees that.
-              ...(review ? {} : { tools: TOOLS }),
-            }),
-          });
-
-          if (!response.ok) {
-            const detail = await response.text();
-            log('error', 'ai', 'AI Builder upstream error', { status: response.status, detail: detail.slice(0, 300) });
-            return fail(`AI service error: ${response.status}`);
+          // One automatic retry. A turn that comes back with no text and no
+          // tool call, or does not come back at all, is usually a passing
+          // fault upstream, and asking again is cheaper than making the user do it.
+          let turn = await askModel(apiKey, messages, review);
+          if ('failure' in turn) {
+            log('warn', 'ai', `AI Builder turn failed (${turn.failure}), retrying once`, turn.detail);
+            logEvent({
+              user,
+              source: 'builder',
+              kind: 'error',
+              name: `${turn.failure}_retried`.slice(0, 100),
+              detail: { ...turn.detail, review, round, screenshots: withImage.size },
+              ok: false,
+              durationMs: Date.now() - started,
+            });
+            step('That did not come back. Trying once more');
+            turn = await askModel(apiKey, messages, review);
+          }
+          if ('failure' in turn) {
+            log('error', 'ai', `AI Builder turn failed twice (${turn.failure})`, turn.detail);
+            logEvent({
+              user,
+              source: 'builder',
+              kind: 'error',
+              name: turn.failure.slice(0, 100),
+              detail: { ...turn.detail, review, round, retried: true, screenshots: withImage.size },
+              ok: false,
+              durationMs: Date.now() - started,
+            });
+            return fail('Something went wrong, please try again.');
           }
 
-          const data = await response.json();
-          const choice = data?.choices?.[0];
-          const message = choice?.message;
-          const upstreamError = data?.error?.message || choice?.error?.message;
-          if (!message || upstreamError) {
-            log('error', 'ai', 'AI Builder got no message', { error: upstreamError, finish: choice?.finish_reason });
-            return fail(upstreamError ? `AI service error: ${String(upstreamError).slice(0, 200)}` : 'The AI Builder did not manage a reply.');
-          }
-
+          const { message, reply } = turn;
           const toolCalls = (message.tool_calls || []) as ToolCall[];
           if (toolCalls.length === 0) {
-            const reply = messageText(message.content);
-
-            // No text and no tool call is a failure, not an answer. Saying
-            // why — usually the token budget — beats showing an empty reply.
-            if (!reply) {
-              const finish = String(choice?.finish_reason || 'unknown');
-              log('error', 'ai', 'AI Builder returned an empty reply', { finish, usage: data?.usage });
-              logEvent({
-                user,
-                source: 'builder',
-                kind: 'error',
-                name: 'empty_reply',
-                detail: { finish, usage: data?.usage, review, screenshots: withImage.size },
-                ok: false,
-                durationMs: Date.now() - started,
-              });
-              return fail(
-                `The AI Builder returned nothing (stop reason: ${finish}). Please try again.`
-              );
-            }
-
             const nothingToRaise = review && reply.replace(/[.\s]/g, '').toUpperCase() === REVIEW_OK;
 
             logEvent({

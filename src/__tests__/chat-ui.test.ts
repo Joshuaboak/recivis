@@ -11,7 +11,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('@/lib/db', () => ({ query: vi.fn(), initDB: vi.fn() }));
 
-import { splitUiBlocks, hasUiControls, parseUiSpec } from '@/lib/chat-ui';
+import { splitUiBlocks, hasUiControls, parseUiSpec, isAllowedPortalHref, liftTrailingOrderLink, confirmYieldsToLineItem } from '@/lib/chat-ui';
 import { describeRender } from '@/components/chat/ChatMessage';
 import { builderAccessAllowed } from '@/lib/builder-access';
 import { knowledgeAsPrompt, type KnowledgeEntry } from '@/lib/assistant-store';
@@ -134,5 +134,91 @@ describe('knowledgeAsPrompt', () => {
     const prompt = knowledgeAsPrompt(Array.from({ length: 10 }, (_, i) => entry(i, 'x'.repeat(2000))));
     expect(prompt.length).toBeLessThan(13000);
     expect(prompt).not.toContain('### Entry 9');
+  });
+});
+
+describe('link buttons', () => {
+  it('reads a link button to an order', () => {
+    expect(parseUiSpec('{"type":"link_button","label":"Open order","href":"/orders/123"}')).toEqual({
+      type: 'link_button',
+      label: 'Open order',
+      href: '/orders/123',
+    });
+  });
+
+  it('opens only the listed portal pages', () => {
+    for (const href of ['/orders/1', '/accounts/2', '/leads/3', '/assets', '/orders']) {
+      expect(isAllowedPortalHref(href)).toBe(true);
+    }
+    for (const href of [
+      'https://evil.example/orders/1',
+      '//evil.example/orders/1',
+      '/admin',
+      '/orders/1?next=//evil.example',
+      '/orders/abc',
+      'javascript:alert(1)',
+      '',
+    ]) {
+      expect(isAllowedPortalHref(href)).toBe(false);
+      expect(typeof parseUiSpec(JSON.stringify({ type: 'link_button', label: 'Go', href }))).toBe('string');
+    }
+  });
+
+  it('takes link options in a choice beside ordinary ones, and rejects a bad one', () => {
+    expect(parseUiSpec('{"type":"choice","options":["Add another",{"label":"Open order","href":"/orders/9"}]}')).toEqual({
+      type: 'choice',
+      options: ['Add another', { label: 'Open order', href: '/orders/9' }],
+    });
+    expect(typeof parseUiSpec('{"type":"choice","options":["A",{"label":"B","href":"https://x.example"}]}')).toBe('string');
+  });
+
+  it('still reads a choice of plain strings as before', () => {
+    expect(parseUiSpec('{"type":"choice","options":["SU","MU"]}')).toEqual({ type: 'choice', options: ['SU', 'MU'] });
+  });
+
+  it('draws a closing order link as the button, plain or as a heading', () => {
+    for (const last of ['[Open order →](/orders/42)', '### [Open order →](/orders/42)']) {
+      const parts = liftTrailingOrderLink(splitUiBlocks(`Order created.\n\n${last}\n`));
+      expect(parts).toEqual([
+        { kind: 'text', text: 'Order created.\n' },
+        { kind: 'ui', spec: { type: 'link_button', label: 'Open order →', href: '/orders/42' } },
+      ]);
+    }
+  });
+
+  it('leaves a link in the middle of a reply, or to another page, alone', () => {
+    const middle = splitUiBlocks('[Open order](/orders/42)\n\nAnything else?');
+    expect(liftTrailingOrderLink(middle)).toBe(middle);
+    const other = splitUiBlocks('Done.\n\n[Open](https://example.com/orders/42)');
+    expect(liftTrailingOrderLink(other)).toBe(other);
+  });
+
+  it('draws one button when the reply states it and also ends with the link', () => {
+    const reply = `Done.\n\n${block('{"type":"link_button","label":"Open order","href":"/orders/42"}')}\n\n### [Open order →](/orders/42)`;
+    const buttons = liftTrailingOrderLink(splitUiBlocks(reply)).filter((p) => p.kind === 'ui');
+    expect(buttons).toHaveLength(1);
+  });
+
+  it('offers the PO drop zone from a link button href', () => {
+    const reply = `Invoice created.\n\n${block('{"type":"link_button","label":"Open order","href":"/orders/5577900001234"}')}`;
+    expect(describeRender(reply)).toEqual([
+      'stated: link button "Open order" opening /orders/5577900001234',
+      'PO attachment drop zone',
+    ]);
+  });
+});
+
+describe('one Create Order per message', () => {
+  it('does not draw confirm buttons beside a line item form', () => {
+    const reply = `Details:\n\n${block('{"type":"line_item","quantity":1,"startDate":"01/01/2027","endDate":"31/12/2027","price":"100"}')}\n\n${block('{"type":"confirm","yes":"Create Order","no":"Cancel"}')}`;
+    expect(confirmYieldsToLineItem(splitUiBlocks(reply))).toBe(true);
+    const drawn = describeRender(reply);
+    expect(drawn).toContain('stated: line item form');
+    expect(drawn.some((line) => line.includes('NOT drawn'))).toBe(true);
+    expect(drawn.some((line) => line.startsWith('stated: confirm'))).toBe(false);
+  });
+
+  it('draws confirm buttons on their own', () => {
+    expect(confirmYieldsToLineItem(splitUiBlocks(block('{"type":"confirm"}')))).toBe(false);
   });
 });

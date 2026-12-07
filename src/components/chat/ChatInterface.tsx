@@ -88,6 +88,7 @@ function writeStoredTranscript(messages: ChatMessage[]) {
         apiContent: m.apiContent,
         timestamp: m.timestamp,
         components: m.components,
+        poAttachment: m.poAttachment,
       })),
     };
     window.sessionStorage.setItem(CHAT_SESSION_KEY, JSON.stringify(payload));
@@ -186,7 +187,9 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     clearStoredTranscript();
   };
 
-  const sendMessage = useCallback(async (content: string, via: InputVia = 'typed') => {
+  // `controlMessageId` is the message a clicked control sits on. The server
+  // refuses it unless that is the latest reply it gave this conversation.
+  const sendMessage = useCallback(async (content: string, via: InputVia = 'typed', controlMessageId?: string) => {
     if (!content.trim() || isLoading) return;
 
     const userMessage: ChatMessage = {
@@ -217,7 +220,11 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
           content: m.apiContent || m.content,
         }));
 
-      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via }, assistantId);
+      await fetchSSE(
+        '/api/chat',
+        { messages: apiMessages, user, conversationId: conversationId.current, via, replyId: assistantId, controlMessageId },
+        assistantId
+      );
     } catch (error) {
       updateMessage(assistantId, {
         content: `Something went wrong: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`,
@@ -229,20 +236,28 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     }
   }, [isLoading, messages, user, addMessage, updateMessage, setIsLoading]);
 
-  /** Auto-attach the pending PO file when an invoice is created */
-  const autoAttachPendingFile = useCallback(async (responseContent: string) => {
+  /**
+   * Attach the uploaded PO to the order a reply has just created, and say how
+   * it went. Runs before the reply is shown, so the result can sit at the top
+   * of it rather than arrive as a second message underneath. Null when there
+   * is no staged PO or the reply did not create an order.
+   */
+  const attachPendingPO = useCallback(async (responseContent: string): Promise<ChatMessage['poAttachment'] | null> => {
     const file = useAppStore.getState().pendingPOFile;
-    if (!file) return;
+    if (!file) return null;
 
-    // Check if response contains a newly created invoice link
-    // The assistant links to the portal (/orders/{id}) now; the CRM shape is
-    // kept for older replies.
+    // The assistant links to the portal (/orders/{id}) — in the prose or as a
+    // link_button href; the CRM shape is kept for older replies.
     const invoiceMatch = responseContent.match(/\/orders\/(\d+)/i) || responseContent.match(/\/Invoices\/(\d+)/);
-    if (!invoiceMatch) return;
+    if (!invoiceMatch) return null;
 
     const invoiceId = invoiceMatch[1];
     const lower = responseContent.toLowerCase();
-    if (!(lower.includes('invoice created') || lower.includes('created') || lower.includes('success'))) return;
+    if (!(lower.includes('invoice created') || lower.includes('created') || lower.includes('success'))) return null;
+
+    // Taken off the stage before the upload, so nothing can send it twice.
+    useAppStore.getState().setPendingPOFile(null);
+    setStatusMessage('Attaching the PO document...');
 
     try {
       const res = await fetch('/api/attach-file', {
@@ -255,23 +270,18 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
           moduleName: 'Invoices',
         }),
       });
-
-      if (res.ok) {
-        // Add a system-like message confirming attachment
-        addMessage({
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: `PO document **${file.fileName}** automatically attached to the invoice.`,
-          timestamp: new Date(),
-        });
-      }
-    } catch {
-      // Non-critical — user can still attach manually
+      if (res.ok) return { fileName: file.fileName, invoiceId, ok: true };
+      const data = await res.json().catch(() => null);
+      return { fileName: file.fileName, invoiceId, ok: false, error: data?.error || `HTTP ${res.status}` };
+    } catch (error) {
+      return {
+        fileName: file.fileName,
+        invoiceId,
+        ok: false,
+        error: error instanceof Error ? error.message : 'the upload did not go through',
+      };
     }
-
-    // Clear the pending file regardless
-    useAppStore.getState().setPendingPOFile(null);
-  }, [addMessage]);
+  }, []);
 
   /** Stream SSE from the chat API, updating status and final content */
   const fetchSSE = useCallback(async (url: string, body: unknown, assistantId: string) => {
@@ -308,14 +318,16 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
           } else if (event.type === 'tool') {
             trace.push(event.call);
           } else if (event.type === 'done') {
+            // An uploaded PO goes onto the new order first; the reply is held
+            // back until that is settled, and then says how it went.
+            const poAttachment = await attachPendingPO(event.content);
             updateMessage(assistantId, {
               content: event.content,
               isStreaming: false,
               trace,
+              ...(poAttachment ? { poAttachment } : {}),
             });
             setStatusMessage('');
-            // Auto-attach pending PO file if invoice was just created
-            autoAttachPendingFile(event.content);
           } else if (event.type === 'error') {
             updateMessage(assistantId, {
               content: `Error: ${event.error}`,
@@ -329,7 +341,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
         }
       }
     }
-  }, [updateMessage]);
+  }, [updateMessage, attachPendingPO]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -395,7 +407,7 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
         { role: 'user', content: poMessage },
       ].filter((m) => m.role !== 'system');
 
-      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via: 'po-upload' }, assistantId);
+      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via: 'po-upload', replyId: assistantId }, assistantId);
     } catch (error) {
       updateMessage(assistantId, {
         content: `Failed to process the file: ${error instanceof Error ? error.message : 'Unknown error'}. You can paste the PO details as text instead.`,
@@ -413,7 +425,11 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
       if (detail && typeof detail === 'string') {
         sendMessage(detail, 'button');
       } else if (detail && typeof detail.text === 'string') {
-        sendMessage(detail.text, detail.via === 'form' ? 'form' : 'button');
+        sendMessage(
+          detail.text,
+          detail.via === 'form' ? 'form' : 'button',
+          typeof detail.messageId === 'string' ? detail.messageId : undefined
+        );
       }
     };
     window.addEventListener('recivis-send-message', handler);
@@ -463,6 +479,8 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
                 key={message.id}
                 message={message}
                 index={index}
+                // Only the last message can still be answered.
+                stale={index !== messages.length - 1}
               />
             ))}
           </AnimatePresence>

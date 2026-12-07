@@ -161,6 +161,32 @@ export function logEvent(event: AssistantEvent): void {
   ).catch(() => {});
 }
 
+/**
+ * The id of the last reply the assistant gave in a conversation, or null when
+ * there is none on record (a new conversation, or the database is down).
+ *
+ * This is what makes a control answerable only once: the chat sends the id of
+ * the message a clicked control sits on, and a click from any message but this
+ * one is refused. Null means "cannot tell", and the caller lets it through —
+ * rule 1 at the top of the file: the assistant does not stop working because
+ * its log is unreachable.
+ */
+export async function latestReplyId(conversationId: string): Promise<string | null> {
+  try {
+    const result = await query(
+      `SELECT detail->>'replyId' AS reply_id
+       FROM assistant_events
+       WHERE conversation_id = $1 AND source = 'assistant' AND detail->>'replyId' IS NOT NULL
+       ORDER BY id DESC
+       LIMIT 1`,
+      [conversationId.slice(0, 64)]
+    );
+    return (result.rows[0]?.reply_id as string | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function recentEvents(options: {
   limit?: number;
   kind?: string;

@@ -113,6 +113,11 @@ export interface ChatMessage {
   isStreaming?: boolean;
   /** The tool calls made to produce this reply, for the AI Builder to inspect. */
   trace?: ToolTrace[];
+  /**
+   * How the automatic attach of an uploaded PO went for the order this reply
+   * created. Shown at the top of the reply. The file itself is never kept.
+   */
+  poAttachment?: { fileName: string; invoiceId: string; ok: boolean; error?: string };
 }
 
 /** One tool call behind an assistant reply. */

@@ -63,7 +63,7 @@ export const toolDefinitions = [
   },
   {
     name: 'get_related_records',
-    description: 'Get records from a related list of a parent record. E.g. get Contacts related to an Account, or Assets related to an Account.',
+    description: 'Get records from a related list of a parent record. E.g. get Contacts related to an Account. Not for the assets of an account: that related list is hidden in the CRM and the call fails — search Assets1 by Account instead.',
     input_schema: {
       type: 'object' as const,
       properties: {
@@ -77,7 +77,7 @@ export const toolDefinitions = [
         },
         related_list: {
           type: 'string',
-          description: 'Related list API name e.g. Contacts, Assets.',
+          description: 'Related list API name e.g. Contacts, Invoices.',
         },
         fields: {
           type: 'string',
@@ -288,6 +288,20 @@ Pick the control by what the user has to do next:
   \`\`\`ui
   {"type":"line_item","quantity":1,"startDate":"01/03/2027","endDate":"28/02/2028","price":"1850.00","currency":"$"}
   \`\`\`
+  The form only sends the line back. It has no "Create Order" button, and a
+  confirm block in the same message is not drawn. Offer Create Order / add
+  another line in your next reply, as a confirm block under the summary.
+
+- **Open a page in the portal** → link_button. One large button; it opens the
+  page and sends you nothing. Use it for the order you have just created.
+  \`\`\`ui
+  {"type":"link_button","label":"Open order","href":"/orders/5577900001234"}
+  \`\`\`
+  A choice option may open a page too, as {"label":"View order","href":"/orders/5577900001234"}
+  beside ordinary string options. The href must be one of the portal paths
+  listed under links — /orders/{id}, /accounts/{id}, /leads/{id}, /assets,
+  /orders — with nothing in front of it. Any other address makes the whole
+  block invalid.
 
 - **A genuinely open question** ("which account or email?") → no block. They
   type into the message box.
@@ -297,6 +311,9 @@ Rules:
   fine only when they belong to the same step.
 - A message with a ui block gets exactly the controls you stated and no others,
   so state every control the step needs.
+- Controls work only on your latest message. As soon as the user answers, every
+  earlier button and form is switched off, so never tell them to go back and
+  use one — state it again.
 - When you ask the user to choose from rows in a table, also give a choice
   block — a table alone cannot be clicked.
 - Where this prompt says to present a numbered list of options or fields, use
@@ -400,11 +417,19 @@ Operators: equals, not_equals, starts_with, contains, greater_equal, less_equal,
 
 ### Related lists
 - Accounts → Contacts (related list name: "Contacts")
-- Accounts → Assets (related list name: "Assets")
+- Accounts → Invoices (related list name: "Invoices")
+- Accounts → Assets: **do not use get_related_records.** The related list
+  ("Assets", over the Assets1 module) is hidden on the Accounts layout, and the
+  CRM answers a hidden list with INVALID_DATA "the relation name given seems to
+  be invalid". Search the Assets1 module instead:
+  search_records, module Assets1, criteria (Account:equals:{account_id})
+  For a partner-scoped user add the Reseller filter, as for every Assets1
+  search: ((Account:equals:{account_id})and(Reseller:equals:{reseller_id}))
+  Fields: Name,Product,Status,Start_Date,Renewal_Date,Quantity,Serial_Key,Account,Reseller,Upgraded_To_Key,Renewal_Invoice_Generated,Not_Renewing_Asset,Record_Status__s
 
 ### Tool usage tips
 - For searching: use "criteria" for exact field matches, "word" for broad keyword search, "email" for email lookups
-- For fetching related contacts/assets: use get_related_records with parent_module="Accounts"
+- For fetching an account's contacts: use get_related_records with parent_module="Accounts". For its assets: search Assets1 by Account (see Related lists)
 - When creating invoices: trigger should be ["workflow"] only for Send/Approve updates, not for initial Draft creation
 - Fetch supporting data (reseller, account, org variables) in parallel where possible
 
@@ -503,7 +528,7 @@ After account + contact confirmed:
 
 ### Phase 3: Renewal Invoice
 1. Identify account (must exist already)
-2. Fetch related assets (related list: Assets). Silently exclude: Upgraded_To_Key has value, NFR, Educational, Evaluation, Home Use products. Do NOT tell the user about the filtering.
+2. Fetch the account's assets by searching Assets1 with criteria (Account:equals:{account_id}), plus the Reseller filter for a partner-scoped user — not get_related_records (see Related lists). Silently exclude: Upgraded_To_Key has value, NFR, Educational, Evaluation, Home Use products. Do NOT tell the user about the filtering.
 3. Show Active assets table with FULL product names (Status=Active, Renewal_Date >= today, Not_Renewing_Asset != true, Renewal_Invoice_Generated != true). Include columns: #, Product (full name), Qty, Renewal Date, Serial Key, Reseller
 4. Show Archived/Expired table for reference
 5. Ask user to select assets by number (e.g. "1, 3, 4") — this is required for the renewal function
@@ -572,7 +597,7 @@ When you receive extracted PO data, process it efficiently:
    - New Product indicators: "new", "perpetual", "subscription", or perpetual + maintenance together
 3. **LINE ITEM CONSOLIDATION:** If PO has BOTH a perpetual licence line AND a 12-month maintenance line for the same product, consolidate into ONE line using the "Includes 12 Months Maintenance" perpetual product variant. Add both PO prices together. Invoice type = New Product.
 4. **ASSET CODE (CRITICAL FOR RENEWALS):** If invoice type is Renewal:
-   - Fetch all related assets for the account
+   - Fetch all the account's assets: search Assets1 with criteria (Account:equals:{account_id}), plus the Reseller filter for a partner-scoped user — not get_related_records (see Related lists)
    - Find the active asset matching the product (match by product family: CSD, STR, CEZ, CSP)
    - If PO includes a serial/licence key, match directly by Serial_Key
    - The Asset_Code field on the line item MUST be set to the matching asset record ID

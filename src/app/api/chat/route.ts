@@ -13,7 +13,7 @@ import {
   recordIsVisible,
   visibleAccountIds,
 } from '@/lib/record-access';
-import { getKnowledgePrompt, logEvent } from '@/lib/assistant-store';
+import { getKnowledgePrompt, latestReplyId, logEvent } from '@/lib/assistant-store';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -319,13 +319,39 @@ export async function POST(request: NextRequest) {
       }
 
       try {
-        const { messages, conversationId: rawConversationId, via } = await request.json();
+        const {
+          messages,
+          conversationId: rawConversationId,
+          via,
+          replyId: rawReplyId,
+          controlMessageId: rawControlMessageId,
+        } = await request.json();
         const conversationId = typeof rawConversationId === 'string' ? rawConversationId : null;
+        /** The id the chat will give this reply. Logged, so the next click can be checked against it. */
+        const replyId = typeof rawReplyId === 'string' ? rawReplyId.slice(0, 64) : undefined;
+        const controlMessageId = typeof rawControlMessageId === 'string' ? rawControlMessageId.slice(0, 64) : null;
         /** One row in the action log for this conversation. */
         const record = (
           kind: string,
           extra: { name?: string; detail?: Record<string, unknown>; ok?: boolean; durationMs?: number } = {}
         ) => logEvent({ conversationId, user: authUser, source: 'assistant', kind, ...extra });
+
+        // A button or form answers the reply it sits on, and only while that is
+        // the latest one. A click from an earlier message — an old "Create
+        // Order" under a summary that has since changed, a second tab, a
+        // replayed request — is refused before the model sees it.
+        if (controlMessageId && conversationId) {
+          const latest = await latestReplyId(conversationId);
+          if (latest && latest !== controlMessageId) {
+            log('warn', 'api', 'Stale control submission refused', { controlMessageId, latest });
+            record('error', { name: 'stale_control', detail: { controlMessageId, latest }, ok: false });
+            sendEvent('error', {
+              error: 'That button or form belongs to an earlier message, so nothing was done. Use the controls on the latest reply, or type your answer.',
+            });
+            controller.close();
+            return;
+          }
+        }
 
         const lastUserMsg = messages.filter((m: { role: string }) => m.role === 'user').pop();
         const userInput = typeof lastUserMsg?.content === 'string'
@@ -432,7 +458,7 @@ export async function POST(request: NextRequest) {
             }, Date.now() - requestStart);
 
             record('assistant_message', {
-              detail: { text: (assistantMessage.content || '').slice(0, 2000), iterations: iteration },
+              detail: { text: (assistantMessage.content || '').slice(0, 2000), iterations: iteration, replyId },
               ok: true,
               durationMs: Date.now() - requestStart,
             });
@@ -549,7 +575,7 @@ export async function POST(request: NextRequest) {
         }
 
         log('warn', 'api', 'Hit max iterations', { iterations: iteration }, Date.now() - requestStart);
-        record('error', { name: 'max_iterations', detail: { iterations: iteration }, ok: false });
+        record('error', { name: 'max_iterations', detail: { iterations: iteration, replyId }, ok: false });
         sendEvent('done', {
           content: 'Reached the maximum number of operations. Please try again.',
         });

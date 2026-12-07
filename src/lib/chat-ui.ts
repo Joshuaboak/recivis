@@ -32,8 +32,17 @@ export interface UiField {
   options: string[];
 }
 
+/** A button that opens a portal page instead of sending a message. */
+export interface UiLink {
+  label: string;
+  href: string;
+}
+
+export type ChoiceOption = string | UiLink;
+
 export type UiSpec =
-  | { type: 'choice'; options: string[] }
+  | { type: 'choice'; options: ChoiceOption[] }
+  | { type: 'link_button'; label: string; href: string }
   | { type: 'form'; fields: UiField[]; submit: string }
   | { type: 'confirm'; yes: string; no: string; yesMessage: string; noMessage: string }
   | { type: 'line_item'; quantity: number; startDate: string; endDate: string; price: string; currency: string };
@@ -59,6 +68,16 @@ function stringList(value: unknown, max: number): string[] {
   return value.map(text).filter(Boolean).slice(0, max);
 }
 
+/**
+ * The portal pages a control may open: an order, a customer, a lead, the
+ * licence list and the orders list. A relative path and nothing else — no
+ * host, no protocol-relative `//`, no query string — so a control can never
+ * send the reader somewhere the model made up.
+ */
+export function isAllowedPortalHref(href: string): boolean {
+  return /^\/(?:(?:orders|accounts|leads)\/\d+|orders|assets)$/.test(href);
+}
+
 /** A usable spec, or the reason it is not one. */
 export function parseUiSpec(raw: string): UiSpec | string {
   let data: Record<string, unknown>;
@@ -71,9 +90,28 @@ export function parseUiSpec(raw: string): UiSpec | string {
 
   switch (data.type) {
     case 'choice': {
-      const options = stringList(data.options, MAX_OPTIONS);
+      const options: ChoiceOption[] = [];
+      for (const entry of Array.isArray(data.options) ? data.options.slice(0, MAX_OPTIONS) : []) {
+        if (entry && typeof entry === 'object') {
+          const label = text((entry as Record<string, unknown>).label);
+          const href = text((entry as Record<string, unknown>).href);
+          if (!label) continue;
+          if (href && !isAllowedPortalHref(href)) return `"${href.slice(0, 80)}" is not a portal page a button may open`;
+          options.push(href ? { label, href } : label);
+        } else if (text(entry)) {
+          options.push(text(entry));
+        }
+      }
       if (options.length < 2) return 'a choice needs at least two options';
       return { type: 'choice', options };
+    }
+
+    case 'link_button': {
+      const label = text(data.label);
+      const href = text(data.href);
+      if (!label) return 'a link button needs a label';
+      if (!isAllowedPortalHref(href)) return `"${href.slice(0, 80)}" is not a portal page a button may open`;
+      return { type: 'link_button', label, href };
     }
 
     case 'form': {
@@ -154,4 +192,43 @@ export function splitUiBlocks(content: string): ContentPart[] {
 /** Whether a reply states its own controls, which switches the guessing off. */
 export function hasUiControls(parts: ContentPart[]): boolean {
   return parts.some((part) => part.kind === 'ui');
+}
+
+const TRAILING_ORDER_LINK = /^(?:#{1,6}\s+)?\[([^\]]+)\]\((\/orders\/\d+)\)$/;
+
+/**
+ * A reply that ends with a link to an order on a line of its own — plain, or
+ * as a heading such as "### [Open order →](/orders/123)" — has that line drawn
+ * as the same large button a link_button block gives. This is the fallback for
+ * replies that do not state the button; when the reply states one for the same
+ * order, the line is dropped so there is one button and not two.
+ */
+export function liftTrailingOrderLink(parts: ContentPart[]): ContentPart[] {
+  const last = parts[parts.length - 1];
+  if (!last || last.kind !== 'text') return parts;
+
+  const lines = last.text.trimEnd().split('\n');
+  const match = lines[lines.length - 1].trim().match(TRAILING_ORDER_LINK);
+  if (!match) return parts;
+
+  const label = match[1].replace(/\*\*/g, '').trim();
+  const href = match[2];
+  const rest = lines.slice(0, -1).join('\n');
+  const stated = parts.some(
+    (part) => part.kind === 'ui' && part.spec.type === 'link_button' && part.spec.href === href
+  );
+
+  const lifted: ContentPart[] = parts.slice(0, -1);
+  if (rest.trim()) lifted.push({ kind: 'text', text: rest });
+  if (!stated && label) lifted.push({ kind: 'ui', spec: { type: 'link_button', label, href } });
+  return lifted;
+}
+
+/**
+ * Whether a confirm block is left undrawn. In a message that also holds a
+ * line item form, the form is what has to be answered: a "Create Order" beside
+ * it would create the order from the values as they were before any edit.
+ */
+export function confirmYieldsToLineItem(parts: ContentPart[]): boolean {
+  return parts.some((part) => part.kind === 'ui' && part.spec.type === 'line_item');
 }

@@ -229,8 +229,11 @@ export default function BuilderPanel() {
           setMessages((prev) => [...prev, { role: 'assistant', content: data.reply, finding: true }]);
           if (!openRef.current) setUnread(true);
         }
-      } catch {
-        // A failed review is not worth interrupting anyone for.
+      } catch (e) {
+        // Said, not swallowed: a review that fails in silence looks exactly
+        // like a review that found nothing. The server has already retried.
+        setError(`Automatic review: ${e instanceof Error ? e.message : 'Something went wrong, please try again.'}`);
+        if (!openRef.current) setUnread(true);
       }
       setReviewing(false);
     };

@@ -1,14 +1,20 @@
 'use client';
 
 import { motion } from 'framer-motion';
-import { Bot, User, CheckCircle, Pencil, X, Plus, Trash2 } from 'lucide-react';
+import { Bot, User, CheckCircle, Pencil, X, Plus, Trash2, AlertTriangle } from 'lucide-react';
 import type { ChatMessage } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
 import LineItemForm from './LineItemForm';
 import DataForm, { parseFieldList } from './DataForm';
 import POAttachment from './POAttachment';
 import { GuardedLink } from '@/components/GuardedLink';
-import { splitUiBlocks, hasUiControls, type UiSpec } from '@/lib/chat-ui';
+import {
+  splitUiBlocks,
+  hasUiControls,
+  liftTrailingOrderLink,
+  confirmYieldsToLineItem,
+  type UiSpec,
+} from '@/lib/chat-ui';
 
 /**
  * The order id in a message, when that message is one the PO drop zone belongs
@@ -20,7 +26,9 @@ import { splitUiBlocks, hasUiControls, type UiSpec } from '@/lib/chat-ui';
  * the links changed.
  */
 const ORDER_ID_PATTERNS = [
-  /\/orders\/(\d+)/i,   // portal path — what the assistant emits now
+  // Portal path — a markdown link, or the href of a link_button block. The
+  // reply is searched whole, ui blocks included, so either is found.
+  /\/orders\/(\d+)/i,
   /\/Invoices\/(\d+)/,  // CRM URL — older replies, and CSA staff
 ];
 
@@ -179,7 +187,20 @@ function getPromptButtons(type: PromptType): { primary: { label: string; message
 interface ChatMessageProps {
   message: ChatMessage;
   index: number;
+  /**
+   * True once anything has been said after this message. Its controls then
+   * belong to a question that has been answered, and are drawn switched off:
+   * an old "Create Order" must not still be live under a superseded summary.
+   */
+  stale?: boolean;
 }
+
+/** The large button that opens a portal page. */
+const LINK_BUTTON_CLASS =
+  'inline-flex items-center justify-center px-6 py-3.5 bg-csa-accent text-white text-base font-bold rounded-xl hover:bg-csa-primary transition-colors';
+
+/** Added to a button that sends a message, for when its message is stale. */
+const OFF = ' disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none';
 
 /**
  * Detect if a block of numbered lines looks like selectable options
@@ -205,20 +226,37 @@ function looksLikeOptions(items: string[]): boolean {
  * comes from. Mirrors the rendering below; change them together.
  */
 export function describeRender(content: string): string[] {
-  const parts = splitUiBlocks(content);
+  const stated = splitUiBlocks(content);
+  const parts = liftTrailingOrderLink(stated);
   const drawn: string[] = [];
 
   for (const part of parts) {
     if (part.kind === 'invalid') drawn.push(`ui block ignored (${part.reason})`);
     if (part.kind !== 'ui') continue;
     const spec = part.spec;
-    if (spec.type === 'choice') drawn.push(`stated: ${spec.options.length} choice buttons`);
+    if (spec.type === 'choice') {
+      const links = spec.options.filter((option) => typeof option !== 'string').length;
+      drawn.push(`stated: ${spec.options.length} choice buttons${links ? ` (${links} open a page)` : ''}`);
+    }
     else if (spec.type === 'form') drawn.push(`stated: form (${spec.fields.map((f) => `${f.label}:${f.type}`).join(', ')})`);
-    else if (spec.type === 'confirm') drawn.push(`stated: confirm buttons (${spec.yes} / ${spec.no})`);
+    else if (spec.type === 'confirm') {
+      drawn.push(
+        confirmYieldsToLineItem(parts)
+          ? `confirm buttons (${spec.yes} / ${spec.no}) NOT drawn: the line item form in the same message has to be submitted first`
+          : `stated: confirm buttons (${spec.yes} / ${spec.no})`
+      );
+    }
+    else if (spec.type === 'link_button') {
+      drawn.push(
+        stated.includes(part)
+          ? `stated: link button "${spec.label}" opening ${spec.href}`
+          : `guessed: closing order link drawn as a large button "${spec.label}" opening ${spec.href}`
+      );
+    }
     else drawn.push('stated: line item form');
   }
 
-  if (!hasUiControls(parts)) {
+  if (!hasUiControls(stated)) {
     const lines = content.split('\n');
     let i = 0;
     while (i < lines.length) {
@@ -232,9 +270,10 @@ export function describeRender(content: string): string[] {
       else if (looksLikeOptions(items)) drawn.push(`guessed: numbered list of ${items.length} drawn as buttons`);
       else drawn.push(`guessed: numbered list of ${items.length} drawn as plain text`);
     }
-    if (detectLineItemPrompt(content)) drawn.push('guessed: line item form (quantity, dates, price)');
+    const lineItem = detectLineItemPrompt(content);
+    if (lineItem) drawn.push('guessed: line item form (quantity, dates, price)');
     const prompt = detectPromptType(content);
-    if (prompt) drawn.push(`guessed: ${prompt} buttons from the closing sentence`);
+    if (prompt && !(lineItem && prompt === 'confirm_create')) drawn.push(`guessed: ${prompt} buttons from the closing sentence`);
   }
 
   if (detectInvoiceForAttachment(content)) drawn.push('PO attachment drop zone');
@@ -558,7 +597,7 @@ function renderTable(lines: string[], key: number, onOptionClick?: (text: string
   );
 }
 
-export default function ChatMessageComponent({ message, index }: ChatMessageProps) {
+export default function ChatMessageComponent({ message, index, stale = false }: ChatMessageProps) {
   const { addMessage, isLoading } = useAppStore();
   const isUser = message.role === 'user';
   const isStreaming = message.isStreaming && !message.content;
@@ -567,31 +606,53 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
 
   // `via` records how the answer was given, so the action log can tell a
   // clicked option from a filled form from something typed.
+  // `messageId` says which message the control sits on; the server refuses a
+  // submission from any message but the latest reply.
   const send = (text: string, via: 'button' | 'form') => {
-    if (isLoading) return;
-    window.dispatchEvent(new CustomEvent('recivis-send-message', { detail: { text, via } }));
+    if (isLoading || stale) return;
+    window.dispatchEvent(new CustomEvent('recivis-send-message', { detail: { text, via, messageId: message.id } }));
   };
   const handleOptionClick = (text: string) => send(text, 'button');
   const handleFormSubmit = (text: string) => send(text, 'form');
 
-  const parts = splitUiBlocks(message.content);
+  const statedParts = splitUiBlocks(message.content);
   // A reply that states its controls is drawn from them alone.
-  const explicit = hasUiControls(parts);
+  const explicit = hasUiControls(statedParts);
+  const parts = liftTrailingOrderLink(statedParts);
+  const locked = isLoading || stale;
+  // Guessed controls are not drawn at all on a stale message: the list they
+  // were read from shows as the plain list it is.
+  const guess = !explicit && !stale;
+  const guessedLineItem = guess && !isLoading ? detectLineItemPrompt(message.content) : null;
+  const attached = message.poAttachment;
 
   const renderControl = (spec: UiSpec, key: number) => {
     switch (spec.type) {
       case 'choice':
         return (
           <div key={key} className="flex flex-wrap gap-2 my-3">
-            {spec.options.map((option, oi) => (
-              <button
-                key={oi}
-                onClick={() => handleOptionClick(option)}
-                className="px-4 py-2.5 text-sm font-semibold text-left bg-surface-raised border border-border-subtle rounded-xl hover:border-csa-accent hover:bg-csa-accent/10 text-text-secondary hover:text-csa-accent transition-all duration-150 cursor-pointer"
-              >
-                {option}
-              </button>
-            ))}
+            {spec.options.map((option, oi) =>
+              typeof option === 'string' ? (
+                <button
+                  key={oi}
+                  onClick={() => handleOptionClick(option)}
+                  disabled={stale}
+                  className={"px-4 py-2.5 text-sm font-semibold text-left bg-surface-raised border border-border-subtle rounded-xl hover:border-csa-accent hover:bg-csa-accent/10 text-text-secondary hover:text-csa-accent transition-all duration-150 cursor-pointer" + OFF}
+                >
+                  {option}
+                </button>
+              ) : (
+                // Opens a page and sends nothing, so it stays usable on an
+                // old message, as a link in the prose does.
+                <GuardedLink
+                  key={oi}
+                  href={option.href}
+                  className="px-4 py-2.5 text-sm font-semibold bg-csa-accent/15 border border-csa-accent/40 rounded-xl text-csa-accent hover:bg-csa-accent/25 transition-all duration-150"
+                >
+                  {option.label}
+                </GuardedLink>
+              )
+            )}
           </div>
         );
       case 'form':
@@ -609,23 +670,26 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
               options: field.options,
             }))}
             onSubmit={handleFormSubmit}
-            disabled={isLoading}
+            disabled={locked}
             submitLabel={spec.submit}
           />
         );
       case 'confirm':
+        if (confirmYieldsToLineItem(parts)) return null;
         return (
           <div key={key} className="flex gap-3 mt-4">
             <button
               onClick={() => handleOptionClick(spec.yesMessage)}
-              className="flex items-center gap-2 px-5 py-2.5 bg-success/15 border-2 border-success/30 rounded-xl text-success text-sm font-semibold hover:bg-success/25 hover:border-success/50 transition-all cursor-pointer"
+              disabled={stale}
+              className={"flex items-center gap-2 px-5 py-2.5 bg-success/15 border-2 border-success/30 rounded-xl text-success text-sm font-semibold hover:bg-success/25 hover:border-success/50 transition-all cursor-pointer" + OFF}
             >
               <CheckCircle size={16} />
               {spec.yes}
             </button>
             <button
               onClick={() => handleOptionClick(spec.noMessage)}
-              className="flex items-center gap-2 px-5 py-2.5 bg-surface-raised border-2 border-border-subtle rounded-xl text-text-secondary text-sm font-semibold hover:border-csa-accent hover:text-csa-accent transition-all cursor-pointer"
+              disabled={stale}
+              className={"flex items-center gap-2 px-5 py-2.5 bg-surface-raised border-2 border-border-subtle rounded-xl text-text-secondary text-sm font-semibold hover:border-csa-accent hover:text-csa-accent transition-all cursor-pointer" + OFF}
             >
               <X size={16} />
               {spec.no}
@@ -638,8 +702,16 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
             key={key}
             defaults={spec}
             onSubmit={handleFormSubmit}
-            disabled={isLoading}
+            disabled={locked}
           />
+        );
+      case 'link_button':
+        return (
+          <div key={key} className="mt-4">
+            <GuardedLink href={spec.href} className={LINK_BUTTON_CLASS}>
+              {spec.label}
+            </GuardedLink>
+          </div>
         );
     }
   };
@@ -676,10 +748,25 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
           <p className="text-sm text-text-primary">{message.content}</p>
         ) : (
           <div className="space-y-1">
+            {/* How the automatic attach of an uploaded PO went — first, so the
+                reply reads: attached, then the order, then the way to open it. */}
+            {attached && (attached.ok ? (
+              <div className="mb-3 flex items-center gap-3 px-4 py-3 bg-success/10 border-2 border-success/30 rounded-xl">
+                <CheckCircle size={18} className="text-success flex-shrink-0" />
+                <span className="text-sm text-success font-semibold">{attached.fileName} attached</span>
+              </div>
+            ) : (
+              <div className="mb-3 flex items-start gap-3 px-4 py-3 bg-error/10 border-2 border-error/30 rounded-xl">
+                <AlertTriangle size={18} className="text-error flex-shrink-0 mt-0.5" />
+                <span className="text-sm text-error font-semibold">
+                  {attached.fileName} was NOT attached to this order{attached.error ? ` (${attached.error})` : ''}. Add it with the box below.
+                </span>
+              </div>
+            ))}
             {parts.map((part, pi) =>
               part.kind === 'text' ? (
                 <div key={pi} className="space-y-1">
-                  {renderMarkdown(part.text, handleOptionClick, !explicit, handleFormSubmit)}
+                  {renderMarkdown(part.text, stale ? undefined : handleOptionClick, guess, stale ? undefined : handleFormSubmit)}
                 </div>
               ) : part.kind === 'ui' ? (
                 renderControl(part.spec, pi)
@@ -689,21 +776,20 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
         )}
 
         {/* Line item form — shown when Claude asks for quantity/dates/price */}
-        {!isUser && !isLoading && !explicit && (() => {
-          const lineItemDefaults = detectLineItemPrompt(message.content);
-          if (!lineItemDefaults) return null;
-          return (
-            <LineItemForm
-              defaults={lineItemDefaults}
-              onSubmit={handleFormSubmit}
-              disabled={isLoading}
-            />
-          );
-        })()}
+        {!isUser && guessedLineItem && (
+          <LineItemForm
+            defaults={guessedLineItem}
+            onSubmit={handleFormSubmit}
+            disabled={isLoading}
+          />
+        )}
 
         {/* Action buttons — shown when Claude asks yes/no or confirmation questions */}
-        {!isUser && !isLoading && !explicit && (() => {
+        {!isUser && !isLoading && guess && (() => {
           const promptType = detectPromptType(message.content);
+          // Beside a line item form, "Create Order" would create the order
+          // from the values as they were before the form was touched.
+          if (guessedLineItem && promptType === 'confirm_create') return null;
           const buttons = getPromptButtons(promptType);
           if (!buttons) return null;
           return (
@@ -727,8 +813,11 @@ export default function ChatMessageComponent({ message, index }: ChatMessageProp
         })()}
 
         {/* PO Attachment zone — shown when invoice is created or PO number mentioned */}
-        {!isUser && !isLoading && (() => {
-          const invoiceId = detectInvoiceForAttachment(message.content);
+        {/* Not on a stale message, and not where the uploaded PO has already
+            been attached automatically — that would attach it twice. Where the
+            automatic attach failed, it is offered whatever the reply says. */}
+        {!isUser && !isLoading && !stale && !attached?.ok && (() => {
+          const invoiceId = attached ? attached.invoiceId : detectInvoiceForAttachment(message.content);
           if (!invoiceId) return null;
           return (
             <POAttachment
