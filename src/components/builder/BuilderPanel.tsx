@@ -60,7 +60,9 @@ function readThread(): BuilderMessage[] {
   if (typeof window === 'undefined') return [];
   try {
     const parsed = JSON.parse(window.localStorage.getItem(THREAD_KEY) || '[]');
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    // Drop empty replies left behind by a failed turn.
+    return parsed.filter((m) => m?.role === 'user' || String(m?.content || '').trim());
   } catch {
     return [];
   }

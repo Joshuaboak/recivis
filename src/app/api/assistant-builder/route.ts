@@ -352,6 +352,22 @@ export async function GET(request: NextRequest) {
   });
 }
 
+/**
+ * The text of a model message. Content arrives as a string, or as a list of
+ * parts when the model returns more than text, and only the text parts are a
+ * reply.
+ */
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+      ? (part as { text: string }).text
+      : ''))
+    .join('')
+    .trim();
+}
+
 /** What a tool call is doing, in words the window can show as it happens. */
 function describeStep(name: string, args: Record<string, unknown>): string {
   const title = String(args.title || '').slice(0, 80);
@@ -435,6 +451,9 @@ export async function POST(request: NextRequest) {
             : incoming
                 .map((m, index) => ({ m, index }))
                 .filter(({ m }) => m.role === 'user' || m.role === 'assistant')
+                // An empty turn is a failed reply that was kept; the model API
+                // rejects or is confused by one.
+                .filter(({ m, index }) => String(m.content || '').trim() || withImage.has(index))
                 .map(({ m, index }) => {
                   const text = String(m.content || '').slice(0, 6000);
                   return withImage.has(index)
@@ -471,7 +490,8 @@ export async function POST(request: NextRequest) {
             body: JSON.stringify({
               model: BUILDER_MODEL,
               messages,
-              max_tokens: review ? 500 : 2000,
+              // No max_tokens: the model's own limit applies. A cap here cut
+              // replies off before any text was written.
               // A review only reads. Giving it no tools is what guarantees that.
               ...(review ? {} : { tools: TOOLS }),
             }),
@@ -484,12 +504,37 @@ export async function POST(request: NextRequest) {
           }
 
           const data = await response.json();
-          const message = data?.choices?.[0]?.message;
-          if (!message) return fail('The AI Builder did not manage a reply.');
+          const choice = data?.choices?.[0];
+          const message = choice?.message;
+          const upstreamError = data?.error?.message || choice?.error?.message;
+          if (!message || upstreamError) {
+            log('error', 'ai', 'AI Builder got no message', { error: upstreamError, finish: choice?.finish_reason });
+            return fail(upstreamError ? `AI service error: ${String(upstreamError).slice(0, 200)}` : 'The AI Builder did not manage a reply.');
+          }
 
           const toolCalls = (message.tool_calls || []) as ToolCall[];
           if (toolCalls.length === 0) {
-            const reply = String(message.content || '').trim();
+            const reply = messageText(message.content);
+
+            // No text and no tool call is a failure, not an answer. Saying
+            // why — usually the token budget — beats showing an empty reply.
+            if (!reply) {
+              const finish = String(choice?.finish_reason || 'unknown');
+              log('error', 'ai', 'AI Builder returned an empty reply', { finish, usage: data?.usage });
+              logEvent({
+                user,
+                source: 'builder',
+                kind: 'error',
+                name: 'empty_reply',
+                detail: { finish, usage: data?.usage, review, screenshots: withImage.size },
+                ok: false,
+                durationMs: Date.now() - started,
+              });
+              return fail(
+                `The AI Builder returned nothing (stop reason: ${finish}). Please try again.`
+              );
+            }
+
             const nothingToRaise = review && reply.replace(/[.\s]/g, '').toUpperCase() === REVIEW_OK;
 
             logEvent({
@@ -513,7 +558,7 @@ export async function POST(request: NextRequest) {
           }
 
           // What the model said before reaching for a tool is part of what it is doing.
-          const aside = String(message.content || '').trim();
+          const aside = messageText(message.content);
           if (aside) step(aside.slice(0, 300));
 
           messages.push(message);
