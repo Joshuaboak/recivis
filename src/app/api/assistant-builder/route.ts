@@ -15,8 +15,15 @@
  *
  * GET  — saved scripts for anyone who can use the assistant; whether the caller
  *        may open the Builder; and the knowledge entries if they may.
- * POST — one Builder turn. `mode: "review"` is the automatic check after each
- *        Order Assistant reply: read-only, and answers "OK" when nothing is wrong.
+ * POST — one Builder turn, streamed as server-sent events so the window can
+ *        show each step as it happens: `step` (what it is doing now), then
+ *        `done` (the reply) or `error`. `mode: "review"` is the automatic check
+ *        after each Order Assistant reply: read-only, and its reply is empty
+ *        when nothing is wrong.
+ *
+ * What the Builder changes is permanent. Knowledge entries and scripts are rows
+ * in PostgreSQL: they outlive the browser tab, the session and every deploy,
+ * and apply to every user of the assistant until someone changes them again.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -38,10 +45,19 @@ import {
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-/** Rewriting another model's instructions is the hard part; it gets the large model. */
+/**
+ * OpenRouter's alias for whichever Opus is newest, so this follows new
+ * releases without a deploy. Used for the conversation and the per-reply
+ * review alike.
+ */
 const BUILDER_MODEL = '~anthropic/claude-opus-latest';
-/** The per-reply check runs constantly and mostly answers "OK". */
-const REVIEW_MODEL = '~anthropic/claude-sonnet-latest';
+
+/** A screenshot, as a data URL. Anything else in the image slot is dropped. */
+const IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+/** About 6 MB of image once decoded. */
+const MAX_IMAGE_CHARS = 8_000_000;
+/** Only the most recent screenshots are re-sent; older ones have been answered. */
+const MAX_IMAGES_PER_REQUEST = 3;
 
 const MAX_TOOL_ROUNDS = 8;
 const MAX_HISTORY = 20;
@@ -272,6 +288,9 @@ add that too.`;
 ${task}
 
 ## What you can change
+Everything you save is permanent and shared: it is stored in the portal's
+database, survives sign-out and redeploys, and applies to every user of the
+Order Assistant from then on. Write each entry to still be right in a year.
 - **Knowledge entries.** Each is appended to the Order Assistant's system prompt
   under "Company Knowledge & Corrections" and applies from its next message. An
   entry outranks the built-in prompt on wording, flow and UI controls. This is
@@ -333,6 +352,23 @@ export async function GET(request: NextRequest) {
   });
 }
 
+/** What a tool call is doing, in words the window can show as it happens. */
+function describeStep(name: string, args: Record<string, unknown>): string {
+  const title = String(args.title || '').slice(0, 80);
+  switch (name) {
+    case 'add_knowledge': return `Teaching the assistant: ${title}`;
+    case 'save_script': return `Saving script: ${title}`;
+    case 'update_entry':
+      return args.enabled === false ? `Switching off entry #${args.id}` : `Updating entry #${args.id}${title ? ` (${title})` : ''}`;
+    case 'delete_entry': return `Deleting entry #${args.id}`;
+    case 'get_activity':
+      return `Reading the action log${args.failed_only ? ' (failures only)' : ''}${args.kind ? ` — ${args.kind}` : ''}`;
+    case 'get_activity_stats': return `Summarising the last ${typeof args.days === 'number' ? args.days : 30} days of activity`;
+    case 'log_issue': return `Logging a code issue: ${title}`;
+    default: return `Running ${name}`;
+  }
+}
+
 export async function POST(request: NextRequest) {
   const authResult = await requireAuth(request);
   if (authResult instanceof NextResponse) return authResult;
@@ -347,104 +383,179 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'OpenRouter API key not configured' }, { status: 500 });
   }
 
-  const started = Date.now();
+  let body: Record<string, unknown>;
   try {
-    const body = await request.json();
-    const review = body.mode === 'review';
-    const transcript: TranscriptTurn[] = Array.isArray(body.transcript) ? body.transcript.slice(-MAX_TRANSCRIPT) : [];
-    const incoming: Array<{ role: string; content: string }> = Array.isArray(body.messages)
-      ? body.messages.slice(-MAX_HISTORY)
-      : [];
-
-    const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: await buildSystemPrompt(user, transcript, review) },
-      ...(review
-        ? [{ role: 'user', content: 'Review the latest reply.' }]
-        : incoming
-            .filter((m) => m.role === 'user' || m.role === 'assistant')
-            .map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 6000) }))),
-    ];
-
-    // A conversation that opens with a review finding starts on an assistant
-    // turn, which the model API does not accept as a first message.
-    if (!review && messages[1]?.role === 'assistant') {
-      messages.splice(1, 0, { role: 'user', content: '(Automatic review of the latest Order Assistant reply.)' });
-    }
-
-    let changed = false;
-
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const response = await fetch(OPENROUTER_URL, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://recivis.up.railway.app',
-          'X-Title': 'ReCivis AI Builder',
-        },
-        body: JSON.stringify({
-          model: review ? REVIEW_MODEL : BUILDER_MODEL,
-          messages,
-          max_tokens: review ? 500 : 2000,
-          // A review only reads. Giving it no tools is what guarantees that.
-          ...(review ? {} : { tools: TOOLS }),
-        }),
-      });
-
-      if (!response.ok) {
-        const detail = await response.text();
-        log('error', 'ai', 'AI Builder upstream error', { status: response.status, detail: detail.slice(0, 300) });
-        return NextResponse.json({ error: `AI service error: ${response.status}` }, { status: 502 });
-      }
-
-      const data = await response.json();
-      const message = data?.choices?.[0]?.message;
-      if (!message) {
-        return NextResponse.json({ error: 'The AI Builder did not manage a reply.' }, { status: 502 });
-      }
-
-      const toolCalls = (message.tool_calls || []) as ToolCall[];
-      if (toolCalls.length === 0) {
-        const reply = String(message.content || '').trim();
-        const nothingToRaise = review && reply.replace(/[.\s]/g, '').toUpperCase() === REVIEW_OK;
-
-        logEvent({
-          conversationId: typeof body.conversationId === 'string' ? body.conversationId : null,
-          user,
-          source: 'builder',
-          kind: review ? 'review' : 'builder_message',
-          detail: {
-            ask: review ? undefined : String(incoming[incoming.length - 1]?.content || '').slice(0, 500),
-            reply: reply.slice(0, 2000),
-            changed,
-          },
-          ok: review ? nothingToRaise : true,
-          durationMs: Date.now() - started,
-        });
-
-        return NextResponse.json({ reply: nothingToRaise ? '' : reply, changed });
-      }
-
-      messages.push(message);
-      for (const call of toolCalls) {
-        let args: Record<string, unknown> = {};
-        try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* run with none */ }
-
-        let result: unknown;
-        try {
-          const outcome = await runTool(user, call.function.name, args);
-          result = outcome.result;
-          changed = changed || outcome.changed;
-        } catch (error) {
-          result = { error: error instanceof Error ? error.message : 'Tool failed' };
-        }
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 20000) });
-      }
-    }
-
-    return NextResponse.json({ reply: 'That took more steps than allowed. Please ask again, more narrowly.', changed });
-  } catch (error) {
-    log('error', 'ai', 'AI Builder failed', { error: error instanceof Error ? error.message : String(error) });
-    return NextResponse.json({ error: 'Something went wrong. Please try again.' }, { status: 500 });
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
+
+  const started = Date.now();
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (type: string, data: Record<string, unknown>) =>
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, ...data })}\n\n`));
+      const step = (text: string) => send('step', { text });
+      const fail = (error: string) => { send('error', { error }); controller.close(); };
+
+      try {
+        const review = body.mode === 'review';
+        const transcript: TranscriptTurn[] = Array.isArray(body.transcript) ? body.transcript.slice(-MAX_TRANSCRIPT) : [];
+        const incoming: Array<{ role: string; content: string; image?: string }> = Array.isArray(body.messages)
+          ? body.messages.slice(-MAX_HISTORY)
+          : [];
+
+        // The newest few screenshots, by position in the history.
+        const withImage = new Set(
+          incoming
+            .map((m, index) => ({ m, index }))
+            .filter(({ m }) =>
+              m.role === 'user' &&
+              typeof m.image === 'string' &&
+              m.image.length <= MAX_IMAGE_CHARS &&
+              IMAGE_DATA_URL.test(m.image)
+            )
+            .slice(-MAX_IMAGES_PER_REQUEST)
+            .map(({ index }) => index)
+        );
+
+        step(
+          transcript.length > 0
+            ? `Reading the Order Assistant conversation (${transcript.length} turns) and its instructions`
+            : 'Reading the Order Assistant\'s instructions'
+        );
+        if (withImage.size > 0) step('Looking at the screenshot');
+
+        const messages: Array<Record<string, unknown>> = [
+          { role: 'system', content: await buildSystemPrompt(user, transcript, review) },
+          ...(review
+            ? [{ role: 'user', content: 'Review the latest reply.' }]
+            : incoming
+                .map((m, index) => ({ m, index }))
+                .filter(({ m }) => m.role === 'user' || m.role === 'assistant')
+                .map(({ m, index }) => {
+                  const text = String(m.content || '').slice(0, 6000);
+                  return withImage.has(index)
+                    ? {
+                        role: m.role,
+                        content: [
+                          { type: 'text', text: text || 'See the attached screenshot.' },
+                          { type: 'image_url', image_url: { url: m.image } },
+                        ],
+                      }
+                    : { role: m.role, content: text };
+                })),
+        ];
+
+        // A conversation that opens with a review finding starts on an assistant
+        // turn, which the model API does not accept as a first message.
+        if (!review && messages[1]?.role === 'assistant') {
+          messages.splice(1, 0, { role: 'user', content: '(Automatic review of the latest Order Assistant reply.)' });
+        }
+
+        let changed = false;
+
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          step(round === 0 ? 'Thinking' : 'Working out the next step');
+
+          const response = await fetch(OPENROUTER_URL, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://recivis.up.railway.app',
+              'X-Title': 'ReCivis AI Builder',
+            },
+            body: JSON.stringify({
+              model: BUILDER_MODEL,
+              messages,
+              max_tokens: review ? 500 : 2000,
+              // A review only reads. Giving it no tools is what guarantees that.
+              ...(review ? {} : { tools: TOOLS }),
+            }),
+          });
+
+          if (!response.ok) {
+            const detail = await response.text();
+            log('error', 'ai', 'AI Builder upstream error', { status: response.status, detail: detail.slice(0, 300) });
+            return fail(`AI service error: ${response.status}`);
+          }
+
+          const data = await response.json();
+          const message = data?.choices?.[0]?.message;
+          if (!message) return fail('The AI Builder did not manage a reply.');
+
+          const toolCalls = (message.tool_calls || []) as ToolCall[];
+          if (toolCalls.length === 0) {
+            const reply = String(message.content || '').trim();
+            const nothingToRaise = review && reply.replace(/[.\s]/g, '').toUpperCase() === REVIEW_OK;
+
+            logEvent({
+              conversationId: typeof body.conversationId === 'string' ? body.conversationId : null,
+              user,
+              source: 'builder',
+              kind: review ? 'review' : 'builder_message',
+              detail: {
+                ask: review ? undefined : String(incoming[incoming.length - 1]?.content || '').slice(0, 500),
+                reply: reply.slice(0, 2000),
+                changed,
+                screenshots: withImage.size || undefined,
+              },
+              ok: review ? nothingToRaise : true,
+              durationMs: Date.now() - started,
+            });
+
+            send('done', { reply: nothingToRaise ? '' : reply, changed });
+            controller.close();
+            return;
+          }
+
+          // What the model said before reaching for a tool is part of what it is doing.
+          const aside = String(message.content || '').trim();
+          if (aside) step(aside.slice(0, 300));
+
+          messages.push(message);
+          for (const call of toolCalls) {
+            let args: Record<string, unknown> = {};
+            try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* run with none */ }
+
+            step(describeStep(call.function.name, args));
+
+            let result: unknown;
+            try {
+              const outcome = await runTool(user, call.function.name, args);
+              result = outcome.result;
+              changed = changed || outcome.changed;
+            } catch (error) {
+              result = { error: error instanceof Error ? error.message : 'Tool failed' };
+            }
+
+            const failure = (result as { error?: unknown } | null)?.error;
+            if (failure) step(`That did not work: ${String(failure).slice(0, 200)}`);
+            else if (call.function.name === 'add_knowledge' || call.function.name === 'save_script' || call.function.name === 'update_entry') {
+              step('Saved permanently');
+            }
+
+            messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 20000) });
+          }
+        }
+
+        send('done', { reply: 'That took more steps than allowed. Please ask again, more narrowly.', changed });
+        controller.close();
+      } catch (error) {
+        log('error', 'ai', 'AI Builder failed', { error: error instanceof Error ? error.message : String(error) });
+        fail('Something went wrong. Please try again.');
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    },
+  });
 }
