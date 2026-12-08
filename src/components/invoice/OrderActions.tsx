@@ -150,8 +150,11 @@ export default function OrderActions({
   // moves the order out of Draft/Sent. The refresh that follows used to hit
   // that early return and take this popup away a moment after it appeared.
   // It stays until it is closed: the X, Done, Escape, or a click outside.
+  // Keyed, and returned inside a fragment both times, so React sees one
+  // popup across the status change. Without that it was torn down and built
+  // again when the buttons around it went away, which replayed its entrance.
   const successModal = (
-    <AnimatePresence>
+    <AnimatePresence key="success-popup">
       {successPopup && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto py-8">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setSuccessPopup(null)} />
@@ -195,7 +198,7 @@ export default function OrderActions({
 
   // Only show on Draft or Sent invoices. An approved order is finished with,
   // and nothing here applies to it.
-  if (status !== 'Draft' && status !== 'Sent') return successModal;
+  if (status !== 'Draft' && status !== 'Sent') return <>{successModal}</>;
 
   /**
    * Which buttons this partner and this user can actually reach.
