@@ -17,12 +17,23 @@ import { getKnowledgePrompt, latestReplyId, logEvent } from '@/lib/assistant-sto
 import {
   MEMO_TOOLS,
   buildLookupMemo,
+  cachedProductRead,
+  invoiceSnapshot,
   lookupCustomer,
   resellerContext,
   stripLookupMemo,
+  writtenRecords,
+  writtenSummary,
+  type MemoEntry,
+  type WrittenRecord,
 } from '@/lib/assistant-lookups';
+import { UNAVAILABLE_MESSAGE, assistantModels, callModel, isRetryable, replyProblem } from '@/lib/assistant-model';
+import { currentDateSection, nowInZone, resolveTimeZone } from '@/lib/assistant-time';
 
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+/** How long to wait before the one retry when the provider names no time. */
+const DEFAULT_RETRY_WAIT_MS = 2000;
+/** A provider asking for longer than this is not waited for; the user is told to try again later. */
+const MAX_RETRY_WAIT_MS = 20000;
 
 interface ToolCall {
   id: string;
@@ -326,6 +337,9 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      /** Records this turn created or changed. Once there is one, the turn is never run again. */
+      const written: WrittenRecord[] = [];
+
       try {
         const {
           messages,
@@ -333,6 +347,7 @@ export async function POST(request: NextRequest) {
           via,
           replyId: rawReplyId,
           controlMessageId: rawControlMessageId,
+          timeZone,
         } = await request.json();
         const conversationId = typeof rawConversationId === 'string' ? rawConversationId : null;
         /** The id the chat will give this reply. Logged, so the next click can be checked against it. */
@@ -366,10 +381,15 @@ export async function POST(request: NextRequest) {
           ? lastUserMsg.content.slice(0, 100)
           : '[multimodal]';
 
+        // The user's own day, worked out fresh for this message.
+        const now = nowInZone(resolveTimeZone(timeZone, authUser.resellerRegion));
+
         log('info', 'api', `Chat request from ${authUser.name}`, {
           userInput,
           messageCount: messages.length,
           role: authUser.role,
+          today: now.todayISO,
+          zone: now.zone,
         });
         record('user_message', {
           detail: {
@@ -398,23 +418,61 @@ export async function POST(request: NextRequest) {
           resellerContext(authUser).catch(() => ''),
         ]);
 
+        // Two parts, in this order, so the provider can cache the first. The
+        // built-in prompt and the taught corrections are the same for every
+        // message (the dates in them change once a day); the date line, the
+        // user and their partner records differ per message and come after
+        // the cache breakpoint.
         const systemMessage = {
           role: 'system',
-          // Taught corrections sit after the built-in prompt and before the
-          // user context, so they refine the one without displacing the other.
-          content: getSystemPrompt() + knowledgePrompt + userContext + partnerRecords,
+          content: [
+            {
+              type: 'text',
+              text: getSystemPrompt(now) + knowledgePrompt,
+              cache_control: { type: 'ephemeral' },
+            },
+            { type: 'text', text: currentDateSection(now) + userContext + partnerRecords },
+          ],
         };
 
-        const conversationMessages = [systemMessage, ...messages];
+        // A second breakpoint on the message being answered: every further
+        // model call in this turn (one per round of tool calls) re-reads the
+        // whole conversation up to here from the cache.
+        const history = [...messages];
+        const last = history[history.length - 1];
+        if (last?.role === 'user' && typeof last.content === 'string' && last.content) {
+          history[history.length - 1] = {
+            role: 'user',
+            content: [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }],
+          };
+        }
+
+        const conversationMessages: unknown[] = [systemMessage, ...history];
         const tools = convertTools();
+        const { primary, fallback } = assistantModels();
+        let model = primary;
+        /** A turn is rerun on the fallback model once at most. */
+        let fellBack = false;
         let iteration = 0;
         let maxIterations = 15;
         /**
-         * What this turn read from the CRM, after the RBAC filter. Sent back
-         * with the reply so the next turn still has the record ids — the
-         * conversation holds reply text only, not tool results.
+         * What this turn read from and wrote to the CRM, after the RBAC
+         * filter. Sent back with the reply so the next turn still has the
+         * record ids — the conversation holds reply text only, not tool
+         * results.
          */
-        const lookups: Array<{ name: string; args: string; result: unknown }> = [];
+        const lookups: MemoEntry[] = [];
+
+        /** End the turn with a reply. */
+        const finish = (content: string, ok = true) => {
+          record('assistant_message', {
+            detail: { text: content.slice(0, 2000), iterations: iteration, replyId, model, fellBack },
+            ok,
+            durationMs: Date.now() - requestStart,
+          });
+          sendEvent('done', { content: stripLookupMemo(content), memo: buildLookupMemo(lookups) });
+          controller.close();
+        };
 
         while (maxIterations > 0) {
           maxIterations--;
@@ -423,76 +481,129 @@ export async function POST(request: NextRequest) {
           sendEvent('status', { message: 'Thinking...' });
 
           const aiStart = Date.now();
-          const response = await fetch(OPENROUTER_URL, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-              'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://recivis.up.railway.app',
-              'X-Title': 'ReCivis',
-            },
-            body: JSON.stringify({
-              model: '~anthropic/claude-opus-latest',
+          /** Whether any reply text has reached the chat from this call. */
+          let streamed = false;
+          const callOnce = () => {
+            streamed = false;
+            return callModel({
+              apiKey,
+              model,
               messages: conversationMessages,
               tools,
-              max_tokens: 4096,
-            }),
-          });
+              onText: (text) => {
+                streamed = true;
+                sendEvent('delta', { text });
+              },
+            });
+          };
+
+          let result = await callOnce();
+
+          // One automatic retry for a rate limit or a provider fault, after
+          // however long the provider asked for. A 402 is not retried: asking
+          // again does not pay the bill.
+          if (!result.ok && isRetryable(result.status) && (result.retryAfterMs ?? 0) <= MAX_RETRY_WAIT_MS) {
+            const wait = result.retryAfterMs ?? DEFAULT_RETRY_WAIT_MS;
+            log('warn', 'ai', `Provider error ${result.status}, retrying once in ${wait}ms`, { error: result.body, model });
+            record('error', { name: 'provider_retry', detail: { status: result.status, body: result.body.slice(0, 8000), model, wait }, ok: false });
+            if (streamed) sendEvent('reset', {});
+            await new Promise((resolve) => setTimeout(resolve, wait));
+            result = await callOnce();
+          }
           const aiDuration = Date.now() - aiStart;
 
-          if (!response.ok) {
-            const errText = await response.text();
-            log('error', 'ai', `OpenRouter error ${response.status}`, { error: errText.slice(0, 300) }, aiDuration);
-            record('error', { name: 'openrouter', detail: { status: response.status, error: errText.slice(0, 300) }, ok: false, durationMs: aiDuration });
-            sendEvent('error', { error: `AI service error: ${response.status}` });
-            controller.close();
+          if (!result.ok) {
+            // The whole body, not a slice: it says whether this is credit,
+            // a spending limit, a key limit or the upstream model.
+            log('error', 'ai', `Provider error ${result.status}`, { error: result.body, model, iteration }, aiDuration);
+            record('error', {
+              name: 'provider',
+              detail: { status: result.status, body: result.body.slice(0, 8000), model, iteration, wroteFirst: written.length > 0 },
+              ok: false,
+              durationMs: aiDuration,
+            });
+            // Shown to CSA admins in the chat until a later turn succeeds.
+            if (result.status === 402 || result.status === 429) {
+              record('provider_alert', { name: String(result.status), detail: { body: result.body.slice(0, 2000), model }, ok: false });
+            }
+
+            if (streamed) sendEvent('reset', {});
+            if (written.length > 0) {
+              // Something was saved before the provider failed. Say what, and
+              // link it — "not created" would be untrue and invite a second one.
+              finish(writtenSummary(written), false);
+            } else {
+              sendEvent('error', { error: UNAVAILABLE_MESSAGE, retry: true });
+              controller.close();
+            }
             return;
           }
 
-          const data = await response.json();
-          const choice = data.choices?.[0];
-          const usage = data.usage;
+          const assistantMessage = result.message;
+          const hasToolCalls = !!assistantMessage.tool_calls?.length;
 
           log('info', 'ai', `AI response (iteration ${iteration})`, {
-            hasToolCalls: !!choice?.message?.tool_calls?.length,
-            toolCallCount: choice?.message?.tool_calls?.length || 0,
-            contentLength: choice?.message?.content?.length || 0,
-            promptTokens: usage?.prompt_tokens,
-            completionTokens: usage?.completion_tokens,
-            finishReason: choice?.finish_reason,
+            model,
+            hasToolCalls,
+            toolCallCount: assistantMessage.tool_calls?.length || 0,
+            contentLength: assistantMessage.content.length,
+            promptTokens: result.usage.promptTokens,
+            completionTokens: result.usage.completionTokens,
+            cachedTokens: result.usage.cachedTokens,
+            cacheWriteTokens: result.usage.cacheWriteTokens,
+            finishReason: result.finishReason,
           }, aiDuration);
+          record('model_call', {
+            name: model,
+            detail: { iteration, ...result.usage, finishReason: result.finishReason },
+            ok: true,
+            durationMs: aiDuration,
+          });
 
-          if (!choice) {
-            log('error', 'ai', 'No choice in AI response');
-            sendEvent('error', { error: 'No response from AI' });
-            controller.close();
-            return;
+          // A reply the chat cannot use — an invalid ui block, nothing at all,
+          // tool arguments that do not parse — is rerun once on the fallback
+          // model. Only when the two models differ, and never after this turn
+          // has written a record: running it again could write it twice.
+          const problem = model !== fallback && !fellBack ? replyProblem(assistantMessage) : null;
+          if (problem) {
+            if (written.length === 0) {
+              fellBack = true;
+              log('warn', 'ai', `Model fallback: ${problem}`, { from: model, to: fallback, iteration });
+              record('fallback', { name: problem.slice(0, 80), detail: { reason: problem, from: model, to: fallback, iteration }, ok: true });
+              model = fallback;
+              if (streamed) sendEvent('reset', {});
+              maxIterations++;
+              continue;
+            }
+            log('warn', 'ai', `Model fallback skipped after a write: ${problem}`, { model, iteration });
+            record('fallback', { name: problem.slice(0, 80), detail: { reason: problem, from: model, skipped: 'a record was already written this turn', iteration }, ok: false });
+            if (!hasToolCalls) {
+              if (streamed) sendEvent('reset', {});
+              finish(writtenSummary(written), false);
+              return;
+            }
           }
-
-          const assistantMessage = choice.message;
 
           // No tool calls — final response
-          if (!assistantMessage.tool_calls || assistantMessage.tool_calls.length === 0) {
+          if (!hasToolCalls) {
             log('info', 'api', `Chat complete`, {
               iterations: iteration,
-              responseLength: assistantMessage.content?.length || 0,
+              responseLength: assistantMessage.content.length,
             }, Date.now() - requestStart);
-
-            record('assistant_message', {
-              detail: { text: (assistantMessage.content || '').slice(0, 2000), iterations: iteration, replyId },
-              ok: true,
-              durationMs: Date.now() - requestStart,
-            });
-            sendEvent('done', {
-              content: stripLookupMemo(assistantMessage.content || ''),
-              memo: buildLookupMemo(lookups),
-            });
-            controller.close();
+            finish(assistantMessage.content);
             return;
           }
 
+          // Anything said before the tool calls is working-out, not the
+          // reply. Clear it so the reply does not start halfway down.
+          if (streamed) sendEvent('reset', {});
+
           // Execute tool calls in parallel
-          conversationMessages.push(assistantMessage);
+          conversationMessages.push({
+            role: 'assistant',
+            content: assistantMessage.content || null,
+            tool_calls: assistantMessage.tool_calls,
+          });
           const toolCalls = assistantMessage.tool_calls as ToolCall[];
 
           const firstToolName = toolCalls[0]?.function?.name;
@@ -507,7 +618,7 @@ export async function POST(request: NextRequest) {
             toolCalls.map(async (toolCall) => {
               let args: Record<string, unknown>;
               try {
-                args = JSON.parse(toolCall.function.arguments);
+                args = JSON.parse(toolCall.function.arguments || '{}');
               } catch {
                 args = {};
               }
@@ -546,12 +657,15 @@ export async function POST(request: NextRequest) {
                 }
               }
 
+              // lookup_customer is the portal's own tool: several searches
+              // run together, scoped to the caller inside lookupCustomer.
+              // A repeated Products read is answered from memory.
+              const run = () => toolName === 'lookup_customer'
+                ? lookupCustomer(authUser, args)
+                : cachedProductRead(toolName, args, () => executeZohoTool(toolName, args));
+
               try {
-                // lookup_customer is the portal's own tool: several searches
-                // run together, scoped to the caller inside lookupCustomer.
-                result = toolName === 'lookup_customer'
-                  ? await lookupCustomer(authUser, args)
-                  : await executeZohoTool(toolCall.function.name, args);
+                result = await run();
 
                 const resultStr = JSON.stringify(result);
                 log('info', 'tool', `${toolCall.function.name} success`, {
@@ -569,7 +683,7 @@ export async function POST(request: NextRequest) {
                 } else if (error instanceof Error && error.message.includes('session')) {
                   resetSession();
                   try {
-                    result = await executeZohoTool(toolCall.function.name, args);
+                    result = await run();
                   } catch (retryError) {
                     result = { error: retryError instanceof Error ? retryError.message : 'Tool failed after retry' };
                   }
@@ -589,14 +703,47 @@ export async function POST(request: NextRequest) {
                 result = await filterResultsForRBAC(authUser, toolCall.function.name, args, result);
               }
 
+              let content = typeof result === 'string' ? result : JSON.stringify(result);
+
               if (!failure && MEMO_TOOLS.has(toolName)) {
                 lookups.push({ name: toolName, args: argsText, result });
+              }
+
+              // What was written is remembered too: for the next turn (so it
+              // is never searched for again) and for this one (so a reply
+              // that fails after it can still say what exists).
+              if (!failure && WRITE_TOOLS.has(toolName)) {
+                const records = writtenRecords(toolName, args, result);
+                if (args.module === 'Invoices' && records.length > 0) {
+                  // Read each order back once, here, for its line ids — the
+                  // write result has none, and without them every later edit
+                  // starts with a get_record just to find one.
+                  await Promise.all(records.map(async (rec) => {
+                    const invoice = await fetchRecord('Invoices', rec.id);
+                    if (invoice) rec.fields = { ...invoiceSnapshot(invoice), id: rec.id };
+                  }));
+                  content += `\n\ninvoice_now: ${JSON.stringify(records.map((rec) => rec.fields))}`;
+                }
+                if (records.length > 0) {
+                  written.push(...records);
+                  lookups.push({
+                    name: `${records[0].action} ${records[0].module}`,
+                    args: '',
+                    result: { module: records[0].module, action: records[0].action, records: records.map((rec) => rec.fields) },
+                  });
+                }
+              }
+              if (!failure && toolName === 'call_renewal_function') {
+                // It creates orders, so it counts as a write for the
+                // never-run-twice rule, and its result is carried forward.
+                written.push({ module: 'Renewal', action: 'created', id: '', fields: {} });
+                lookups.push({ name: 'created renewal order', args: argsText, result });
               }
 
               return {
                 role: 'tool' as const,
                 tool_call_id: toolCall.id,
-                content: typeof result === 'string' ? result : JSON.stringify(result),
+                content,
               };
             })
           );
@@ -607,17 +754,21 @@ export async function POST(request: NextRequest) {
         }
 
         log('warn', 'api', 'Hit max iterations', { iterations: iteration }, Date.now() - requestStart);
-        record('error', { name: 'max_iterations', detail: { iterations: iteration, replyId }, ok: false });
-        sendEvent('done', {
-          content: 'Reached the maximum number of operations. Please try again.',
-        });
-        controller.close();
+        record('error', { name: 'max_iterations', detail: { iterations: iteration }, ok: false });
+        finish(
+          written.length > 0
+            ? writtenSummary(written)
+            : 'Reached the maximum number of operations. Please try again.',
+          false
+        );
       } catch (error) {
         log('error', 'api', 'Chat API error', {
           error: error instanceof Error ? error.message : String(error),
         }, Date.now() - requestStart);
         sendEvent('error', {
           error: error instanceof Error ? error.message : 'Internal server error',
+          // Offering "Try again" after a write could write it twice.
+          retry: written.length === 0,
         });
         controller.close();
       }

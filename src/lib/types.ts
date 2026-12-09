@@ -118,6 +118,13 @@ export interface ChatMessage {
    * created. Shown at the top of the reply. The file itself is never kept.
    */
   poAttachment?: { fileName: string; invoiceId: string; ok: boolean; error?: string };
+  /** The turn failed before anything was written, and can be sent again. Draws "Try again". */
+  failed?: boolean;
+  /**
+   * A failed turn that has since been retried: the message that failed and the
+   * one it answered. Neither is shown nor sent to the assistant again.
+   */
+  dropped?: boolean;
 }
 
 /** One tool call behind an assistant reply. */

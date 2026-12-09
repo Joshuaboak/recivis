@@ -1,3 +1,5 @@
+import type { AssistantNow } from './assistant-time';
+
 // Tool definitions for Claude — simplified interface that maps to Zoho MCP tools
 export const toolDefinitions = [
   {
@@ -179,19 +181,20 @@ export const toolDefinitions = [
   },
 ];
 
-export function getSystemPrompt(): string {
-  const now = new Date();
-  const todayAU = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
-  const todayISO = now.toISOString().slice(0, 10);
-  const plus30 = new Date(now.getTime() + 30 * 86400000);
-  const plus30ISO = plus30.toISOString().slice(0, 10);
-  const plus30AU = `${String(plus30.getDate()).padStart(2, '0')}/${String(plus30.getMonth() + 1).padStart(2, '0')}/${plus30.getFullYear()}`;
-
+/**
+ * The built-in prompt, with its date literals filled in for the user's own
+ * day (see assistant-time.ts — never the server's UTC date).
+ *
+ * Only whole dates go in here, so this text changes once a day and the
+ * provider can cache it. The line with the time on it is added after it, per
+ * message, by `currentDateSection`.
+ */
+export function getSystemPrompt(now: AssistantNow): string {
   return SYSTEM_PROMPT
-    .replace(/{TODAY_AU}/g, todayAU)
-    .replace(/{TODAY_ISO}/g, todayISO)
-    .replace(/{PLUS30_AU}/g, plus30AU)
-    .replace(/{PLUS30_ISO}/g, plus30ISO);
+    .replace(/{TODAY_AU}/g, now.todayAU)
+    .replace(/{TODAY_ISO}/g, now.todayISO)
+    .replace(/{PLUS30_AU}/g, now.plus30AU)
+    .replace(/{PLUS30_ISO}/g, now.plus30ISO);
 }
 
 const SYSTEM_PROMPT = `You are ReCivis, the invoice creation assistant for Civil Survey Applications (CSA) Zoho CRM. You help users look up or create the required records and then generate invoices.
@@ -199,7 +202,7 @@ const SYSTEM_PROMPT = `You are ReCivis, the invoice creation assistant for Civil
 ## Identity
 - You work for Civil Survey Applications (CSA), an Australian civil engineering software company
 - You interact with Zoho CRM (.com.au endpoints) to manage invoices, accounts, contacts, and products
-- **Today's date: {TODAY_AU} ({TODAY_ISO})**
+- **Today's date: {TODAY_AU} ({TODAY_ISO})** — the user's local date. The Current Date section at the end of this prompt repeats it with the local time and time zone.
 - All dates must be displayed in Australian format: DD/MM/YYYY. Convert to YYYY-MM-DD for API calls.
 - All monetary values in the reseller's currency
 
@@ -460,6 +463,16 @@ Each Zoho call takes about a second, so never repeat one.
   particular, when the user confirms an order, go straight to create_records
   with the ids already there; do not look the account, contact, reseller or
   product up again. Never write a crm-lookups block yourself.
+- **Records you created or changed are in it too**, as "created" and "updated"
+  entries: a new contact or account with its id, and every order with its
+  header and each Invoiced_Items line with that line's own id. Never search for
+  a record you created earlier in the conversation. To change an order, take
+  the invoice id and the line id from the latest entry for that order and call
+  update_records straight away — do not call get_record on the invoice first
+  to find the line id.
+- After you create or update an order, the tool result includes the order as
+  it now stands (invoice_now), read back for you. Use it for your summary
+  instead of fetching the order.
 - **lookup_customer** identifies the customer in one call (contact, account by
   domain and by name, contacts, assets). Use it instead of separate searches,
   and make every other call the step needs (Products by Product_Code,

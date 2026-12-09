@@ -189,6 +189,26 @@ export function splitUiBlocks(content: string): ContentPart[] {
   return parts;
 }
 
+/**
+ * A reply as it should look while it is still arriving.
+ *
+ * A ui block is drawn only once its closing fence is in, so an unfinished one
+ * — and the first few characters of a fence that may be starting — is held
+ * back rather than shown as raw JSON. Finished blocks stay, and are drawn.
+ */
+export function streamingText(content: string): string {
+  let text = content.replace(/<crm-lookups>[\s\S]*$/, '');
+  const open = text.lastIndexOf('```ui');
+  // Reuses the block pattern: a fence, a line break, anything, a closing fence.
+  if (open !== -1 && !new RegExp(UI_BLOCK.source).test(text.slice(open))) {
+    text = text.slice(0, open);
+  }
+  // "`", "``", "```" or "```u" at the very end may be a ui fence beginning.
+  // (Backticks that close a finished block are not one, and stay.)
+  if (new RegExp(UI_BLOCK.source + '\\s*$').test(text)) return text.trimEnd();
+  return text.replace(/`{1,3}u?$/, '').trimEnd();
+}
+
 /** Whether a reply states its own controls, which switches the guessing off. */
 export function hasUiControls(parts: ContentPart[]): boolean {
   return parts.some((part) => part.kind === 'ui');

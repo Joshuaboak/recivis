@@ -31,12 +31,15 @@ import { requireAuth } from '@/lib/api-auth';
 import type { AuthUser } from '@/lib/api-auth';
 import { log } from '@/lib/logger';
 import { getSystemPrompt } from '@/lib/ai-tools';
+import { nowInZone, resolveTimeZone } from '@/lib/assistant-time';
+import { isAdmin } from '@/lib/api-auth';
 import {
   MAX_ENTRY_CHARS,
   addEntry,
   canUseBuilder,
   deleteEntry,
   eventStats,
+  latestProviderAlert,
   listEntries,
   logEvent,
   recentEvents,
@@ -329,7 +332,7 @@ what actually appeared: "stated" came from a block, "guessed" from prose.
 
 ## The Order Assistant's built-in system prompt
 <order_assistant_prompt>
-${getSystemPrompt()}
+${getSystemPrompt(nowInZone(resolveTimeZone(null, null)))}
 </order_assistant_prompt>
 
 ## Knowledge entries currently taught
@@ -357,6 +360,9 @@ export async function GET(request: NextRequest) {
     access,
     scripts,
     ...(access ? { knowledge: await listEntries('knowledge') } : {}),
+    // CSA's own roles are told when the AI provider is refusing requests for
+    // billing or rate limits, so it is fixed before more partners meet it.
+    ...(isAdmin(user) ? { providerAlert: await latestProviderAlert() } : {}),
   });
 }
 

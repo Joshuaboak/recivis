@@ -277,48 +277,281 @@ export async function lookupCustomer(
   return result;
 }
 
-// --- 3. What a turn looked up, carried to the next turn -------------------
+// --- 3. What a turn looked up or wrote, carried to the next turn ----------
 
 const MEMO_OPEN = '<crm-lookups>';
 const MEMO_CLOSE = '</crm-lookups>';
-const MEMO_ENTRY_LIMIT = 6000;
-const MEMO_TOTAL_LIMIT = 20000;
+/** Past this the block is slimmed — by dropping fields, then whole entries. Never by cutting text. */
+const MEMO_BUDGET = 30000;
 
-/** Read tools whose results are worth having on the next turn. */
+/** Tools whose results are worth having on the next turn. */
 export const MEMO_TOOLS = new Set([
   'lookup_customer', 'search_records', 'get_record', 'get_related_records', 'get_variables',
 ]);
 
-/** The readable body of a tool result: the MCP text when there is one, else JSON. */
-function resultText(result: unknown): string {
-  if (typeof result === 'string') return result;
+/** Bookkeeping fields no later step reads. */
+const NOISE_FIELDS = new Set([
+  'Created_Time', 'Modified_Time', 'Created_By', 'Modified_By', 'Last_Activity_Time',
+  'Tag', 'Locked__s', 'Layout', 'Exchange_Rate', 'Unsubscribed_Mode', 'Unsubscribed_Time',
+  'Record_Image', 'Description', 'Terms_and_Conditions', 'Change_Log_Time__s', 'Last_Enriched_Time__s',
+  'Enrich_Status__s', 'Data_Processing_Basis_Details', 'Data_Source',
+]);
+
+/**
+ * What every record keeps however tight the budget is: enough to act on it
+ * again without fetching it.
+ */
+const ESSENTIAL_FIELDS = new Set([
+  'id', 'Name', 'Full_Name', 'First_Name', 'Last_Name', 'Email', 'Account_Name', 'Account',
+  'Email_Domain', 'Reseller', 'Owner', 'Billing_Country', 'Primary_Contact', 'Secondary_Contact',
+  'Contact_Name', 'Status', 'Start_Date', 'Renewal_Date', 'Serial_Key', 'Product', 'Quantity',
+  'Product_Name', 'Product_Code', 'Unit_Price', 'Product_Active', 'Subject', 'Invoice_Date',
+  'Due_Date', 'Invoice_Type', 'Purchase_Order', 'Currency', 'Grand_Total', 'Invoiced_Items',
+  'List_Price', 'Contract_Term_Years', 'Asset_Code', 'Upgraded_To_Key', 'Region',
+  'Renewal_Invoice_Generated', 'Not_Renewing_Asset', 'Company', 'Record_Status__s',
+  // lookup_customer's own containers
+  'accounts', 'contacts', 'assets', 'matched_contacts', 'more_accounts', 'message', 'note',
+  // write entries
+  'module', 'action', 'records', 'error', 'code', 'details', 'data', 'api_name', 'value', 'variables',
+]);
+
+const LONG_TEXT = 300;
+
+/**
+ * A CRM value with everything nobody will read taken out: nulls, empties,
+ * `$`-prefixed metadata, bookkeeping fields, long free text. Lookups shrink to
+ * id and name. With `essentialOnly`, records keep just the essential fields.
+ * Values are dropped whole or kept whole — nothing is shortened.
+ */
+export function compactValue(value: unknown, essentialOnly = false): unknown {
+  if (value === null || value === undefined || value === '') return undefined;
+  if (Array.isArray(value)) {
+    const items = value.map(v => compactValue(v, essentialOnly)).filter(v => v !== undefined);
+    return items.length > 0 ? items : undefined;
+  }
+  if (typeof value === 'string') return value.length > LONG_TEXT ? undefined : value;
+  if (typeof value !== 'object') return value;
+
+  const record = value as CrmRecord;
+  // A lookup: an id and a name, and nothing else worth keeping.
+  if (typeof record.id === 'string' && typeof record.name === 'string' && Object.keys(record).length <= 4) {
+    return { id: record.id, name: record.name };
+  }
+
+  const out: CrmRecord = {};
+  for (const [key, raw] of Object.entries(record)) {
+    if (key.startsWith('$') || NOISE_FIELDS.has(key)) continue;
+    if (essentialOnly && !ESSENTIAL_FIELDS.has(key)) continue;
+    const compact = compactValue(raw, essentialOnly);
+    if (compact !== undefined) out[key] = compact;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** A tool result as data: the parsed MCP text when there is one, else the value itself. */
+function resultData(result: unknown): unknown {
+  if (typeof result === 'string') {
+    try { return JSON.parse(result); } catch { return result; }
+  }
   const texts = ((result as { content?: Array<{ text?: string }> } | null)?.content || [])
     .map(item => item.text)
     .filter((t): t is string => !!t);
-  return texts.length > 0 ? texts.join('\n') : JSON.stringify(result);
+  if (texts.length === 0) return result;
+  try {
+    const parsed = JSON.parse(texts[0]);
+    // The paging envelope is not needed; the records are.
+    return parsed && typeof parsed === 'object' && Array.isArray(parsed.data) && !parsed.message
+      ? parsed.data
+      : parsed;
+  } catch {
+    return texts.join('\n');
+  }
+}
+
+export interface MemoEntry {
+  name: string;
+  args: string;
+  result: unknown;
+}
+
+function memoLine(entry: MemoEntry, essentialOnly: boolean): string {
+  const data = compactValue(resultData(entry.result), essentialOnly);
+  return `${entry.name} ${entry.args.slice(0, 300)} => ${JSON.stringify(data ?? null)}`;
 }
 
 /**
  * The block appended to a reply (in what is sent to the model, never in what
- * the user sees) listing what that turn read from the CRM. Empty when it read
- * nothing. `result` must already have been through the route's RBAC filter.
+ * the user sees) listing what that turn read from and wrote to the CRM. Empty
+ * when it did neither. Results must already have been through the route's
+ * RBAC filter.
+ *
+ * Every record is whole JSON. When the block is over budget the largest
+ * entries are reduced to their essential fields; if that is still not enough,
+ * the earliest reads are left out entirely and named, so the model knows to
+ * fetch them rather than trust half a record. Writes are never left out.
  */
-export function buildLookupMemo(entries: Array<{ name: string; args: string; result: unknown }>): string {
-  const lines: string[] = [];
-  let used = 0;
-  for (const entry of entries) {
-    let text = resultText(entry.result);
-    if (text.length > MEMO_ENTRY_LIMIT) text = text.slice(0, MEMO_ENTRY_LIMIT) + ' …[cut short]';
-    const line = `${entry.name} ${entry.args.slice(0, 400)} => ${text}`;
-    if (used + line.length > MEMO_TOTAL_LIMIT) break;
-    used += line.length;
-    lines.push(line);
+export function buildLookupMemo(entries: MemoEntry[], budget: number = MEMO_BUDGET): string {
+  if (entries.length === 0) return '';
+
+  const lines = entries.map(entry => memoLine(entry, false));
+  const total = () => lines.reduce((sum, line) => sum + (line?.length ?? 0) + 1, 0);
+
+  // Largest first: slimming one big search usually settles it.
+  const bySize = lines.map((line, i) => ({ i, size: line.length })).sort((a, b) => b.size - a.size);
+  for (const { i } of bySize) {
+    if (total() <= budget) break;
+    lines[i] = memoLine(entries[i], true);
   }
-  if (lines.length === 0) return '';
-  return `${MEMO_OPEN}\n${lines.join('\n')}\n${MEMO_CLOSE}`;
+
+  const left: string[] = [];
+  for (let i = 0; i < entries.length && total() > budget; i++) {
+    if (!MEMO_TOOLS.has(entries[i].name)) continue; // a write
+    left.push(`${entries[i].name} ${entries[i].args.slice(0, 120)}`);
+    lines[i] = '';
+  }
+
+  const body = lines.filter(Boolean);
+  if (left.length > 0) body.push(`(not carried, fetch again if needed: ${left.join('; ')})`);
+  if (body.length === 0) return '';
+  return `${MEMO_OPEN}\n${body.join('\n')}\n${MEMO_CLOSE}`;
 }
 
 /** Take any lookup block out of text the model wrote, so it never reaches the screen. */
 export function stripLookupMemo(content: string): string {
   return content.replace(/<crm-lookups>[\s\S]*?(<\/crm-lookups>|$)/g, '').trimEnd();
+}
+
+// --- 4. What a turn wrote ---------------------------------------------------
+
+/** The fields of a written record worth remembering, by module. */
+const WRITE_FIELDS: Record<string, string[]> = {
+  Contacts: ['First_Name', 'Last_Name', 'Email', 'Account_Name'],
+  Accounts: ['Account_Name', 'Billing_Country', 'Owner', 'Primary_Contact', 'Reseller', 'Email_Domain'],
+  Leads: ['First_Name', 'Last_Name', 'Email', 'Company', 'Reseller'],
+};
+
+const INVOICE_FIELDS = [
+  'Subject', 'Status', 'Invoice_Date', 'Due_Date', 'Invoice_Type', 'Purchase_Order',
+  'Account_Name', 'Contact_Name', 'Reseller', 'Currency', 'Grand_Total', 'Send_Invoice',
+];
+const LINE_FIELDS = [
+  'Product_Name', 'Quantity', 'List_Price', 'Start_Date', 'Renewal_Date', 'Contract_Term_Years', 'Asset_Code', 'Total',
+];
+
+function take(record: CrmRecord, fields: string[]): CrmRecord {
+  const out: CrmRecord = {};
+  if (record.id) out.id = record.id;
+  for (const field of fields) {
+    const value = compactValue(record[field]);
+    if (value !== undefined) out[field] = value;
+  }
+  return out;
+}
+
+/** An invoice as the next turn needs it: header, and each line with its own id. */
+export function invoiceSnapshot(invoice: CrmRecord): CrmRecord {
+  const lines = Array.isArray(invoice.Invoiced_Items) ? (invoice.Invoiced_Items as CrmRecord[]) : [];
+  return { ...take(invoice, INVOICE_FIELDS), Invoiced_Items: lines.map(line => take(line, LINE_FIELDS)) };
+}
+
+/** One record a turn created or changed. */
+export interface WrittenRecord {
+  module: string;
+  action: 'created' | 'updated';
+  id: string;
+  /** What to remember about it. */
+  fields: CrmRecord;
+}
+
+/**
+ * The records a create or update actually wrote, matched to what was sent.
+ * Zoho answers one row per record, in order, each with its own SUCCESS or
+ * error; only the successes come back from here.
+ */
+export function writtenRecords(
+  toolName: string,
+  args: Record<string, unknown>,
+  result: unknown
+): WrittenRecord[] {
+  const moduleName = String(args.module || '');
+  const sent = Array.isArray(args.records) ? (args.records as CrmRecord[]) : [];
+  const data = resultData(result);
+  const rows = Array.isArray(data) ? data : ((data as { data?: unknown[] } | null)?.data ?? []);
+  if (!Array.isArray(rows)) return [];
+
+  const written: WrittenRecord[] = [];
+  rows.forEach((row, i) => {
+    const answer = row as { code?: string; details?: { id?: string } } | null;
+    const id = answer?.details?.id;
+    if (answer?.code !== 'SUCCESS' || !id) return;
+    written.push({
+      module: moduleName,
+      action: toolName === 'create_records' ? 'created' : 'updated',
+      id,
+      fields: { ...take(sent[i] || {}, WRITE_FIELDS[moduleName] || []), id },
+    });
+  });
+  return written;
+}
+
+const PORTAL_PATHS: Record<string, string> = { Invoices: 'orders', Accounts: 'accounts', Leads: 'leads' };
+const NOUNS: Record<string, string> = { Invoices: 'Order', Accounts: 'Customer', Contacts: 'Contact', Leads: 'Lead' };
+
+/**
+ * What to tell the user when a turn wrote to the CRM and then could not finish
+ * its reply. Says what exists now and links it, so nobody creates it twice.
+ * An order goes last, on a line of its own, which the chat draws as a button.
+ */
+export function writtenSummary(written: WrittenRecord[]): string {
+  const seen = new Set<string>();
+  const unique = written.filter(w => {
+    // An order created and then updated in one turn is listed once, as created.
+    const key = `${w.module}:${w.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const describe = (w: WrittenRecord) => {
+    if (w.module === 'Renewal') return '- Renewal order generated — [open orders](/orders)';
+    const noun = NOUNS[w.module] || w.module;
+    const label = [w.fields.Subject, w.fields.Account_Name, w.fields.Email, w.fields.Company]
+      .find((v): v is string => typeof v === 'string' && !!v.trim());
+    const path = PORTAL_PATHS[w.module];
+    const text = `${noun} ${w.action}${label ? `: ${label.trim()}` : ''}`;
+    return path ? `- ${text} — [open](/${path}/${w.id})` : `- ${text}`;
+  };
+  const order = [...unique].reverse().find(w => w.module === 'Invoices');
+  return [
+    'The assistant could not finish its reply, but this was saved before it stopped:',
+    '',
+    ...unique.map(describe),
+    '',
+    'Nothing else was done. Check it before trying again, so it is not created twice.',
+    ...(order ? ['', `[Open order](/orders/${order.id})`] : []),
+  ].join('\n');
+}
+
+// --- 5. Product lookups, remembered ----------------------------------------
+
+const PRODUCT_TTL_MS = 10 * 60 * 1000;
+const productCache = new Map<string, { at: number; result: unknown }>();
+
+/**
+ * A Products read, answered from memory when the same one was made in the last
+ * few minutes. Products are a shared catalogue with no partner data, so one
+ * cache serves everyone. Only the model's own lookups come through here — the
+ * price check on order creation reads the product fresh every time.
+ */
+export async function cachedProductRead(
+  toolName: string,
+  args: Record<string, unknown>,
+  run: () => Promise<unknown>
+): Promise<unknown> {
+  if (args.module !== 'Products' || (toolName !== 'search_records' && toolName !== 'get_record')) return run();
+  const key = `${toolName}:${JSON.stringify(args)}`;
+  const hit = productCache.get(key);
+  if (hit && Date.now() - hit.at < PRODUCT_TTL_MS) return hit.result;
+  const result = await run();
+  if (parseMcpResult(result).data.length > 0) productCache.set(key, { at: Date.now(), result });
+  return result;
 }

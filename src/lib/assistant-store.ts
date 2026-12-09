@@ -187,6 +187,33 @@ export async function latestReplyId(conversationId: string): Promise<string | nu
   }
 }
 
+/**
+ * The latest time the AI provider refused a request for billing (402) or rate
+ * limits (429), if that was in the last day and no reply has succeeded since.
+ * Null otherwise, and null when the database cannot say.
+ */
+export async function latestProviderAlert(): Promise<{ at: string; status: string; body: string } | null> {
+  try {
+    const result = await query(
+      `SELECT created_at, name, detail->>'body' AS body
+       FROM assistant_events
+       WHERE kind = 'provider_alert'
+         AND created_at > NOW() - INTERVAL '24 hours'
+         AND id > COALESCE(
+           (SELECT MAX(id) FROM assistant_events WHERE source = 'assistant' AND kind = 'assistant_message' AND ok = true),
+           0
+         )
+       ORDER BY id DESC
+       LIMIT 1`
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return { at: new Date(row.created_at).toISOString(), status: String(row.name || ''), body: String(row.body || '') };
+  } catch {
+    return null;
+  }
+}
+
 export async function recentEvents(options: {
   limit?: number;
   kind?: string;

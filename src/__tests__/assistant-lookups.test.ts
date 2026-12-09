@@ -15,7 +15,10 @@ vi.mock('@/lib/zoho', async () => {
 });
 vi.mock('@/lib/db', () => ({ query: vi.fn(), initDB: vi.fn() }));
 
-const { significantWords, lookupCustomer, resellerContext, buildLookupMemo, stripLookupMemo } =
+const {
+  significantWords, lookupCustomer, resellerContext, buildLookupMemo, stripLookupMemo,
+  writtenRecords, invoiceSnapshot, writtenSummary, cachedProductRead,
+} =
   await import('@/lib/assistant-lookups');
 const { lineItemMessage } = await import('@/components/chat/LineItemForm');
 type AuthUser = Parameters<typeof lookupCustomer>[0];
@@ -133,19 +136,118 @@ describe('resellerContext', () => {
 });
 
 describe('lookup memo', () => {
-  it('carries results, cuts long ones short, and is empty with nothing to carry', () => {
+  /** Every "name args => json" line must hold JSON that parses — nothing cut in half. */
+  const parsedLines = (memo: string) =>
+    memo.split('\n').filter(l => l.includes(' => ')).map(l => JSON.parse(l.slice(l.indexOf(' => ') + 4)));
+
+  it('is empty with nothing to carry', () => {
     expect(buildLookupMemo([])).toBe('');
-    const memo = buildLookupMemo([
-      { name: 'search_records', args: '{"module":"Products"}', result: mcp([{ id: 'p-1' }]) },
-      { name: 'lookup_customer', args: '{}', result: { accounts: [{ id: 'x'.repeat(7000) }] } },
-    ]);
-    expect(memo.startsWith('<crm-lookups>')).toBe(true);
-    expect(memo).toContain('"id":"p-1"');
-    expect(memo).toContain('[cut short]');
+  });
+
+  it('drops noise fields and keeps records whole', () => {
+    const memo = buildLookupMemo([{
+      name: 'get_record',
+      args: '{"module":"Accounts"}',
+      result: mcp([{
+        id: 'acc-1', Account_Name: 'Northbridge Civil', Billing_Country: 'Romania',
+        Owner: { id: 'own-1', name: 'O', email: 'o@x.com' }, Description: 'x'.repeat(5000),
+        Modified_Time: '2026-01-01', $editable: true, Fax: null, Record_Status__s: 'Available',
+      }]),
+    }]);
+    const [records] = parsedLines(memo);
+    expect(records[0]).toEqual({
+      id: 'acc-1', Account_Name: 'Northbridge Civil', Billing_Country: 'Romania',
+      Owner: { id: 'own-1', name: 'O' }, Record_Status__s: 'Available',
+    });
+  });
+
+  it('slims to essential fields, then leaves out whole reads, but never cuts a record', () => {
+    const asset = (n: number) => ({
+      id: `as-${n}`, Name: `Asset ${n}`, Status: 'Active', Renewal_Date: '2027-01-01', Serial_Key: `KEY-${n}`,
+      Product: { id: 'p-1', name: 'CSD' }, Notes_Field: 'n'.repeat(200), Another: 'a'.repeat(200),
+    });
+    const big = { name: 'search_records', args: '{"module":"Assets1"}', result: mcp(Array.from({ length: 40 }, (_, n) => asset(n))) };
+    const write = { name: 'created Contacts', args: '', result: { module: 'Contacts', action: 'created', records: [{ id: 'con-1', Email: 'a@b.ro' }] } };
+
+    const slimmed = buildLookupMemo([big, write], 9000);
+    const [assets] = parsedLines(slimmed);
+    expect(assets).toHaveLength(40);
+    expect(assets[39]).toMatchObject({ id: 'as-39', Status: 'Active', Renewal_Date: '2027-01-01', Serial_Key: 'KEY-39', Product: { id: 'p-1', name: 'CSD' } });
+    expect(assets[0].Notes_Field).toBeUndefined();
+
+    const dropped = buildLookupMemo([big, write], 500);
+    expect(dropped).toContain('not carried, fetch again if needed: search_records');
+    expect(dropped).toContain('"id":"con-1"'); // a write is never left out
+    expect(() => parsedLines(dropped)).not.toThrow();
   });
 
   it('is stripped from anything the model writes itself', () => {
     expect(stripLookupMemo('Order created.\n\n<crm-lookups>\nx => y\n</crm-lookups>')).toBe('Order created.');
     expect(stripLookupMemo('Plain reply')).toBe('Plain reply');
+  });
+});
+
+describe('written records', () => {
+  it('matches each success to what was sent, and skips failures', () => {
+    const result = mcp([
+      { code: 'SUCCESS', details: { id: 'con-1' } },
+      { code: 'INVALID_DATA', details: {} },
+    ]);
+    const written = writtenRecords('create_records', {
+      module: 'Contacts',
+      records: [
+        { First_Name: 'Ana', Last_Name: 'Pop', Email: 'buget@proiectare6.ro', Account_Name: { id: 'acc-1' }, Phone: '1' },
+        { Last_Name: 'Bad' },
+      ],
+    }, result);
+    expect(written).toEqual([{
+      module: 'Contacts', action: 'created', id: 'con-1',
+      fields: { id: 'con-1', First_Name: 'Ana', Last_Name: 'Pop', Email: 'buget@proiectare6.ro', Account_Name: { id: 'acc-1' } },
+    }]);
+  });
+
+  it('keeps an order\'s header and each line with its own id', () => {
+    const snapshot = invoiceSnapshot({
+      id: 'inv-1', Subject: 'X - Invoice - 10/12/2026', Status: 'Draft', Invoice_Date: '2026-12-10', Due_Date: '2027-01-09',
+      Invoice_Type: 'New Product', Purchase_Order: '1443', Terms_and_Conditions: 't'.repeat(900),
+      Invoiced_Items: [{
+        id: 'line-1', Product_Name: { id: 'p-1', name: 'CSD', Product_Code: 'CSD-SU' }, Quantity: 1, List_Price: 1530,
+        Start_Date: '2026-12-10', Renewal_Date: '2027-12-09', Contract_Term_Years: 0, $in_merge: false,
+      }],
+    });
+    expect(snapshot).toMatchObject({ id: 'inv-1', Status: 'Draft', Purchase_Order: '1443' });
+    expect(snapshot.Terms_and_Conditions).toBeUndefined();
+    expect((snapshot.Invoiced_Items as unknown[])[0]).toEqual({
+      id: 'line-1', Product_Name: { id: 'p-1', name: 'CSD' }, Quantity: 1, List_Price: 1530,
+      Start_Date: '2026-12-10', Renewal_Date: '2027-12-09', Contract_Term_Years: 0,
+    });
+  });
+
+  it('says what was saved and ends on the order link', () => {
+    const text = writtenSummary([
+      { module: 'Contacts', action: 'created', id: 'con-1', fields: { Email: 'a@b.ro', Account_Name: { id: 'acc-1' } } },
+      { module: 'Invoices', action: 'created', id: '5577900001', fields: { Subject: 'X - Invoice' } },
+      { module: 'Invoices', action: 'updated', id: '5577900001', fields: {} },
+    ]);
+    expect(text).toContain('Contact created: a@b.ro');
+    expect(text).toContain('Order created: X - Invoice');
+    expect(text).not.toContain('Order updated');
+    expect(text).not.toContain('has not been created');
+    expect(text.trimEnd().split('\n').pop()).toBe('[Open order](/orders/5577900001)');
+  });
+});
+
+describe('cachedProductRead', () => {
+  it('answers a repeated product search from memory, and nothing else', async () => {
+    const run = vi.fn().mockResolvedValue(mcp([{ id: 'p-1', Product_Code: 'CSD-SU' }]));
+    const args = { module: 'Products', criteria: '(Product_Code:equals:CSD-SU)' };
+    await cachedProductRead('search_records', args, run);
+    await cachedProductRead('search_records', args, run);
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const other = vi.fn().mockResolvedValue(mcp([{ id: 'acc-1' }]));
+    await cachedProductRead('search_records', { module: 'Accounts' }, other);
+    await cachedProductRead('search_records', { module: 'Accounts' }, other);
+    expect(other).toHaveBeenCalledTimes(2);
   });
 });

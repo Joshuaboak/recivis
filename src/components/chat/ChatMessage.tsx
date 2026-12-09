@@ -1,7 +1,7 @@
 'use client';
 
 import { motion } from 'framer-motion';
-import { Bot, User, CheckCircle, Pencil, X, Plus, Trash2, AlertTriangle } from 'lucide-react';
+import { Bot, User, CheckCircle, Pencil, X, Plus, Trash2, AlertTriangle, RotateCcw } from 'lucide-react';
 import type { ChatMessage } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
 import LineItemForm from './LineItemForm';
@@ -13,6 +13,7 @@ import {
   hasUiControls,
   liftTrailingOrderLink,
   confirmYieldsToLineItem,
+  streamingText,
   type UiSpec,
 } from '@/lib/chat-ui';
 
@@ -600,7 +601,9 @@ function renderTable(lines: string[], key: number, onOptionClick?: (text: string
 export default function ChatMessageComponent({ message, index, stale = false }: ChatMessageProps) {
   const { addMessage, isLoading } = useAppStore();
   const isUser = message.role === 'user';
-  const isStreaming = message.isStreaming && !message.content;
+  // While a reply is arriving, an unfinished ui block is held back.
+  const body = message.isStreaming ? streamingText(message.content) : message.content;
+  const isStreaming = message.isStreaming && !body;
 
   if (isStreaming) return null;
 
@@ -615,14 +618,15 @@ export default function ChatMessageComponent({ message, index, stale = false }: 
   const handleOptionClick = (text: string) => send(text, 'button');
   const handleFormSubmit = (text: string) => send(text, 'form');
 
-  const statedParts = splitUiBlocks(message.content);
+  const statedParts = splitUiBlocks(body);
   // A reply that states its controls is drawn from them alone.
   const explicit = hasUiControls(statedParts);
   const parts = liftTrailingOrderLink(statedParts);
   const locked = isLoading || stale;
   // Guessed controls are not drawn at all on a stale message: the list they
   // were read from shows as the plain list it is.
-  const guess = !explicit && !stale;
+  // Nor while the reply is still arriving — half a list is not a question yet.
+  const guess = !explicit && !stale && !message.isStreaming;
   const guessedLineItem = guess && !isLoading ? detectLineItemPrompt(message.content) : null;
   const attached = message.poAttachment;
 
@@ -773,6 +777,19 @@ export default function ChatMessageComponent({ message, index, stale = false }: 
               ) : null
             )}
           </div>
+        )}
+
+        {/* A turn that failed before anything was saved: one click sends the
+            same message again, so nobody has to retype it or hunt for the
+            button it came from. */}
+        {!isUser && message.failed && !stale && !isLoading && (
+          <button
+            onClick={() => window.dispatchEvent(new CustomEvent('recivis-retry', { detail: { messageId: message.id } }))}
+            className="mt-3 flex items-center gap-2 px-5 py-2.5 bg-csa-accent text-white text-sm font-semibold rounded-xl hover:bg-csa-primary transition-colors cursor-pointer"
+          >
+            <RotateCcw size={14} />
+            Try again
+          </button>
         )}
 
         {/* Line item form — shown when Claude asks for quantity/dates/price */}

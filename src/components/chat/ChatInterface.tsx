@@ -81,7 +81,7 @@ function writeStoredTranscript(messages: ChatMessage[]) {
     // bubble can never come back looking live.
     const payload: StoredTranscript = {
       savedAt: Date.now(),
-      messages: messages.map((m) => ({
+      messages: messages.filter((m) => !m.dropped).map((m) => ({
         id: m.id,
         role: m.role,
         content: m.content,
@@ -106,6 +106,15 @@ function clearStoredTranscript() {
   }
 }
 
+/** The browser's time zone, so the assistant's "today" is the user's and not the server's. */
+function browserTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 interface ChatInterfaceProps {
   initialMessage?: string;
   placeholder?: string;
@@ -122,12 +131,17 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
   // Groups one conversation's rows in the action log. Replaced on reset.
   const conversationId = useRef<string>(crypto.randomUUID());
   const [scripts, setScripts] = useState<SavedScript[]>([]);
+  /** For CSA admins: the AI provider is refusing requests (billing or rate limit). */
+  const [providerAlert, setProviderAlert] = useState<{ at: string; status: string } | null>(null);
 
   useEffect(() => {
     const load = () => {
       fetch('/api/assistant-builder')
         .then((res) => (res.ok ? res.json() : null))
-        .then((data) => { if (Array.isArray(data?.scripts)) setScripts(data.scripts); })
+        .then((data) => {
+          if (Array.isArray(data?.scripts)) setScripts(data.scripts);
+          setProviderAlert(data?.providerAlert || null);
+        })
         .catch(() => {});
     };
     load();
@@ -189,13 +203,16 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
 
   // `controlMessageId` is the message a clicked control sits on. The server
   // refuses it unless that is the latest reply it gave this conversation.
-  const sendMessage = useCallback(async (content: string, via: InputVia = 'typed', controlMessageId?: string) => {
+  // `apiContent` is what the assistant is sent when that differs from what is
+  // shown — the parsed text of an uploaded PO, when one is being sent again.
+  const sendMessage = useCallback(async (content: string, via: InputVia = 'typed', controlMessageId?: string, apiContent?: string) => {
     if (!content.trim() || isLoading) return;
 
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
       content: content.trim(),
+      ...(apiContent ? { apiContent } : {}),
       timestamp: new Date(),
     };
     addMessage(userMessage);
@@ -213,8 +230,10 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     addMessage(assistantMessage);
 
     try {
-      const apiMessages = [...messages, userMessage]
-        .filter((m) => m.role !== 'system')
+      // Read from the store, not the closure: a retry marks the failed turn
+      // as dropped a moment before this runs.
+      const apiMessages = [...useAppStore.getState().messages.filter((m) => m.id !== userMessage.id && m.id !== assistantId), userMessage]
+        .filter((m) => m.role !== 'system' && !m.dropped)
         .map((m) => ({
           role: m.role,
           content: m.apiContent || m.content,
@@ -222,19 +241,20 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
 
       await fetchSSE(
         '/api/chat',
-        { messages: apiMessages, user, conversationId: conversationId.current, via, replyId: assistantId, controlMessageId },
+        { messages: apiMessages, user, conversationId: conversationId.current, via, replyId: assistantId, controlMessageId, timeZone: browserTimeZone() },
         assistantId
       );
     } catch (error) {
       updateMessage(assistantId, {
         content: `Something went wrong: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`,
         isStreaming: false,
+        failed: true,
       });
     } finally {
       setIsLoading(false);
       setStatusMessage('');
     }
-  }, [isLoading, messages, user, addMessage, updateMessage, setIsLoading]);
+  }, [isLoading, user, addMessage, updateMessage, setIsLoading]);
 
   /**
    * Attach the uploaded PO to the order a reply has just created, and say how
@@ -299,6 +319,10 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     const decoder = new TextDecoder();
     let buffer = '';
     const trace: ToolTrace[] = [];
+    // The reply so far, as it streams in. Drawn at most every 60ms: a redraw
+    // per token would re-render the whole conversation dozens of times a second.
+    let streamed = '';
+    let lastDrawn = 0;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -317,6 +341,17 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
             setStatusMessage(event.message);
           } else if (event.type === 'tool') {
             trace.push(event.call);
+          } else if (event.type === 'delta') {
+            streamed += event.text || '';
+            if (Date.now() - lastDrawn > 60) {
+              lastDrawn = Date.now();
+              updateMessage(assistantId, { content: streamed });
+            }
+          } else if (event.type === 'reset') {
+            // What had arrived was not the reply after all: working-out before
+            // a lookup, or a reply being produced again.
+            streamed = '';
+            updateMessage(assistantId, { content: '' });
           } else if (event.type === 'done') {
             // An uploaded PO goes onto the new order first; the reply is held
             // back until that is settled, and then says how it went.
@@ -336,9 +371,10 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
             setStatusMessage('');
           } else if (event.type === 'error') {
             updateMessage(assistantId, {
-              content: `Error: ${event.error}`,
+              content: event.retry ? String(event.error) : `Error: ${event.error}`,
               isStreaming: false,
               trace,
+              ...(event.retry ? { failed: true } : {}),
             });
             setStatusMessage('');
           }
@@ -409,15 +445,16 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     try {
       // Step 3: Build API messages using apiContent when available
       const apiMessages = [
-        ...messages.map((m) => ({ role: m.role, content: m.apiContent || m.content })),
+        ...messages.filter((m) => !m.dropped).map((m) => ({ role: m.role, content: m.apiContent || m.content })),
         { role: 'user', content: poMessage },
       ].filter((m) => m.role !== 'system');
 
-      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via: 'po-upload', replyId: assistantId }, assistantId);
+      await fetchSSE('/api/chat', { messages: apiMessages, user, conversationId: conversationId.current, via: 'po-upload', replyId: assistantId, timeZone: browserTimeZone() }, assistantId);
     } catch (error) {
       updateMessage(assistantId, {
         content: `Failed to process the file: ${error instanceof Error ? error.message : 'Unknown error'}. You can paste the PO details as text instead.`,
         isStreaming: false,
+        failed: true,
       });
     } finally {
       setIsLoading(false);
@@ -442,6 +479,25 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     return () => window.removeEventListener('recivis-send-message', handler);
   }, [sendMessage]);
 
+  // "Try again" on a failed turn: send the message it was answering once more.
+  // The failed pair is marked dropped first, so the assistant is not sent the
+  // same request twice with an error between.
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const failedId = (e as CustomEvent).detail?.messageId;
+      const all = useAppStore.getState().messages;
+      const failedIndex = all.findIndex((m) => m.id === failedId);
+      if (failedIndex < 1) return;
+      const asked = all[failedIndex - 1];
+      if (asked.role !== 'user') return;
+      updateMessage(asked.id, { dropped: true });
+      updateMessage(all[failedIndex].id, { dropped: true });
+      sendMessage(asked.content, 'button', undefined, asked.apiContent);
+    };
+    window.addEventListener('recivis-retry', handler);
+    return () => window.removeEventListener('recivis-retry', handler);
+  }, [sendMessage, updateMessage]);
+
   // Listen for file uploads from InvoiceView
   useEffect(() => {
     const handler = (e: Event) => {
@@ -461,6 +517,9 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
     conversationId.current = crypto.randomUUID();
   };
 
+  // A failed turn that was retried is neither shown nor counted.
+  const visible = messages.filter((m) => !m.dropped);
+
   // Show quick actions only when there's just the initial greeting (1 message, from assistant)
   const showQuickActions = quickActions && messages.length === 1 && messages[0]?.role === 'assistant' && !isLoading;
 
@@ -469,6 +528,13 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
       {/* Messages area */}
       <div className="flex-1 overflow-y-auto px-6 py-4">
         <div className="max-w-5xl mx-auto space-y-1">
+          {providerAlert && (
+            <div className="mb-3 px-4 py-3 bg-error/10 border-2 border-error/30 rounded-xl text-sm text-error">
+              <strong>AI provider is refusing requests ({providerAlert.status === '402' ? '402 — credit or spending limit' : `${providerAlert.status} — rate limit`}).</strong>{' '}
+              Last seen {new Date(providerAlert.at).toLocaleString('en-AU')}. Partners are being told the assistant is temporarily unavailable. Check the OpenRouter account&apos;s credits and limits.
+            </div>
+          )}
+
           {/* Never rehydrated silently — the user chooses. */}
           {pendingTranscript ? (
             <DraftRestoreBar
@@ -480,13 +546,13 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
           ) : null}
 
           <AnimatePresence initial={false}>
-            {messages.map((message, index) => (
+            {visible.map((message, index) => (
               <ChatMessageComponent
                 key={message.id}
                 message={message}
                 index={index}
                 // Only the last message can still be answered.
-                stale={index !== messages.length - 1}
+                stale={index !== visible.length - 1}
               />
             ))}
           </AnimatePresence>
