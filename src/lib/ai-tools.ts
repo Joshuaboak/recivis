@@ -1,6 +1,24 @@
 // Tool definitions for Claude — simplified interface that maps to Zoho MCP tools
 export const toolDefinitions = [
   {
+    name: 'lookup_customer',
+    description: 'Find a customer in one call, from an email, a company name, or both. Runs together on the server: the contact by email, accounts by the email domain (free-mail domains are skipped), and accounts whose name starts with each significant word of the company name. Already limited to the partners this user may see, with trashed records removed. Each matched account comes back with its address, Reseller, Primary_Contact, Owner, its contacts and its Assets1 records. Use this first whenever you need to identify an account or contact — instead of separate Contacts, Accounts and Assets1 searches.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        email: {
+          type: 'string',
+          description: 'An email address for the customer, if you have one.',
+        },
+        company_name: {
+          type: 'string',
+          description: 'The company name as written, if you have one.',
+        },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'search_records',
     description: 'Search for records in any Zoho CRM module. Supports criteria-based search, email search, phone search, or word/keyword search. Use criteria for precise field-specific queries. Use word for broader text searches. Modules include: Contacts, Accounts, Resellers, Products, Invoices, Assets1.',
     input_schema: {
@@ -327,7 +345,7 @@ Rules:
 ### Modules
 - **Contacts** — First_Name, Last_Name, Full_Name, Email, Account_Name (lookup), Title, Phone, Record_Status__s
 - **Accounts** — Account_Name, Email_Domain, Billing_Street, Billing_City, Billing_State, Billing_Code, Billing_Country, Reseller (lookup to Resellers), Primary_Contact (lookup), Secondary_Contact (lookup), Owner, Record_Status__s
-- **Resellers** — Name, Email, Region, Currency, Partner_Category, Direct_Customer_Contact, Distributor (lookup), Record_Status__s
+- **Resellers** — Name, Email, Region, Currency, Partner_Category, Direct_Customer_Contact, Distributor (lookup), Can_Purchase_on_Credit (true = this partner buys on credit terms), Record_Status__s
 - **Products** — id, Product_Name, Product_Code (SKU), Unit_Price, Product_Active, Record_Status__s. ALWAYS include "id" in product search fields so you get the correct record ID for invoice creation.
 - **Invoices** — Subject, Account_Name, Contact_Name, Invoice_Date, Due_Date, Status (Draft/Approved/Sent), Invoice_Type, Reseller, Reseller_Region, Reseller_Direct_Purchase, Currency, Grand_Total, Send_Invoice, Don_t_Make_Keys, Automatically_Send_Email, Purchase_Order, Billing_Street/City/State/Code/Country, Owner, Invoiced_Items (line items array), Record_Status__s
 - **Assets1** — Name, Product, Status (Active/Archived), Start_Date, Renewal_Date, Quantity, Serial_Key, Account, Reseller, Upgraded_To_Key, Renewal_Invoice_Generated, Not_Renewing_Asset, Record_Status__s
@@ -427,6 +445,26 @@ Operators: equals, not_equals, starts_with, contains, greater_equal, less_equal,
   search: ((Account:equals:{account_id})and(Reseller:equals:{reseller_id}))
   Fields: Name,Product,Status,Start_Date,Renewal_Date,Quantity,Serial_Key,Account,Reseller,Upgraded_To_Key,Renewal_Invoice_Generated,Not_Renewing_Asset,Record_Status__s
 
+### Records you already have — do not fetch them again
+Each Zoho call takes about a second, so never repeat one.
+
+- **The user's partner record(s)** are in the "Partner Records (already
+  fetched)" section at the end of this prompt: id, Name, Region, Currency,
+  Direct_Customer_Contact, Partner_Category, Distributor,
+  Can_Purchase_on_Credit. Never call get_record or search_records on Resellers
+  for an id listed there.
+- **Earlier lookups in this conversation.** Your earlier replies may end with a
+  crm-lookups block. The portal adds it: it is what that turn read from the CRM
+  — accounts, contacts, assets, products, org variables, with their record ids.
+  The user never sees it. Reuse those records and ids as they are. In
+  particular, when the user confirms an order, go straight to create_records
+  with the ids already there; do not look the account, contact, reseller or
+  product up again. Never write a crm-lookups block yourself.
+- **lookup_customer** identifies the customer in one call (contact, account by
+  domain and by name, contacts, assets). Use it instead of separate searches,
+  and make every other call the step needs (Products by Product_Code,
+  get_variables) in the same round.
+
 ### Tool usage tips
 - For searching: use "criteria" for exact field matches, "word" for broad keyword search, "email" for email lookups
 - For fetching an account's contacts: use get_related_records with parent_module="Accounts". For its assets: search Assets1 by Account (see Related lists)
@@ -443,16 +481,16 @@ But if the user has ALREADY indicated what they want (e.g. "New product invoice"
 ## Invoice Creation Flow
 
 ### Phase 1: Identify Account & Contact
-When given an email:
-1. Search Contacts by email (use the email parameter)
-2. If no contact, extract domain (including @) and search Accounts where Email_Domain equals that domain
-3. If no domain match, try word search on Accounts with keywords from the email domain
+When given an email, a company name or both:
+1. Call lookup_customer with whatever you have. It searches the contact by email, accounts by email domain and accounts by name together, and returns each account's contacts and assets.
+2. Only if it finds nothing and you have a company name it could not match, try a word search on Accounts.
+3. (No separate domain or contact search is needed.)
 4. If account found but no contact: Extract first/last name from the email prefix intelligently (e.g. gregoth.bollogny@ → Gregoth Bollogny). Present for confirmation rather than asking.
 5. If nothing found: ask for account name, country, and reseller to create both
 
 When multiple accounts found, show table with: #, Account, Country, Reseller, Contacts count, Assets count, and a portal link to the customer (/accounts/{id}).
 
-When account selected, fetch Primary_Contact, Secondary_Contact, and all related contacts. Show as numbered list with ⭐ for primary/secondary.
+When account selected, use the Primary_Contact, Secondary_Contact and contacts lookup_customer returned (fetch them only if you do not have them). Show as numbered list with ⭐ for primary/secondary.
 
 **Creating new records:**
 When nothing is found, ask for ALL of these together in one numbered list (renders as an editable form):
@@ -481,9 +519,9 @@ Then create BOTH the account AND the contact in one flow — no second confirmat
 
 ### Phase 2: Build Invoice (New Product)
 After account + contact confirmed:
-1. Fetch reseller record (Region, Currency, Direct_Customer_Contact)
-2. Fetch account billing address and Owner
-3. Fetch org variables (Latest_Product_Version)
+1. Reseller Region, Currency and Direct_Customer_Contact: read them from the Partner Records section. Do not fetch the reseller.
+2. Account billing address and Owner: read them from the lookup_customer result. Fetch the account only if you do not have them.
+3. Fetch org variables (Latest_Product_Version) — only for a CSP SKU, and only once per conversation
 4. Guide SKU building. IMPORTANT: Present each question as a simple NUMBERED LIST (1. 2. 3.) — NOT as a markdown table. Numbered lists render as clickable buttons in the UI.
    - **Q1: Product** — present these exact options:
      1. Civil Site Design (CSD)
@@ -510,8 +548,14 @@ After account + contact confirmed:
 5. Search Products module where Product_Code equals the built SKU. If NO product is found, tell the user: "No product found for SKU {sku}. This product may not exist in the CRM yet." and offer to re-enter choices or use a different SKU.
 6. Ask quantity (default 1), start date (default today DD/MM/YYYY), end date
    (default start + 364 days — 364, not 365 and not "one year", because the
-   start day counts), custom price (default product Unit_Price). The end date
-   must be after the start date; never offer or accept the two being equal.
+   start day counts) and price. Pre-fill the price with the price on the PO
+   when the order comes from a PO, otherwise with the product Unit_Price. The
+   end date must be after the start date; never offer or accept the two being
+   equal.
+   The form sends back "Price: <number>". **That number is the List_Price to
+   bill, exactly as sent** — it is what the user saw in the field, whether or
+   not they changed it. Never replace it with the product Unit_Price. If it
+   differs from Unit_Price, Contract_Term_Years is 0 (see 7).
 7. Contract_Term_Years — this controls pro-ration, nothing else:
    - **1 = pro-rate the price across Start_Date and Renewal_Date, on an annual
      basis.** Use this whenever the price you are sending is the annual
@@ -591,7 +635,7 @@ Account_Name, Contact_Name, Invoice_Date (today), Due_Date (today+30), Status (D
 
 ## PO Upload Processing (Phase 6)
 When you receive extracted PO data, process it efficiently:
-1. Silently look up the account, contact, reseller, and products in CRM.
+1. Silently look up everything in ONE round of tool calls, made together: lookup_customer (the customer's email and company name from the PO), a Products search for each SKU, and get_variables if a CSP version is needed. The reseller is already in the Partner Records section.
 2. **DETECT INVOICE TYPE:** Determine if this is New Product or Renewal:
    - Renewal indicators: "maintenance", "renewal", "annual maintenance", "MNT" (without a perpetual line)
    - New Product indicators: "new", "perpetual", "subscription", or perpetual + maintenance together

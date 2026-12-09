@@ -14,6 +14,13 @@ import {
   visibleAccountIds,
 } from '@/lib/record-access';
 import { getKnowledgePrompt, latestReplyId, logEvent } from '@/lib/assistant-store';
+import {
+  MEMO_TOOLS,
+  buildLookupMemo,
+  lookupCustomer,
+  resellerContext,
+  stripLookupMemo,
+} from '@/lib/assistant-lookups';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -276,6 +283,7 @@ async function filterResultsForRBAC(
 }
 
 const TOOL_STATUS: Record<string, string> = {
+  lookup_customer: 'Looking up the customer...',
   search_records: 'Searching CRM records...',
   get_record: 'Fetching record details...',
   get_related_records: 'Loading related records...',
@@ -383,17 +391,30 @@ export async function POST(request: NextRequest) {
         const userContext = `\n\n## Current User\n- Email: ${authUser.email}\n- Name: ${authUser.name}\n- Role: ${authUser.role}\n- Reseller ID: ${authUser.resellerId || 'N/A'}\n- Allowed Reseller IDs: ${authUser.allowedResellerIds.length > 0 ? authUser.allowedResellerIds.join(', ') : 'ALL (admin)'}\n- Can Create Invoices: ${authUser.permissions.canCreateInvoices}\n- Can Approve Invoices: ${authUser.permissions.canApproveInvoices}\n- Can Send Invoices: ${authUser.permissions.canSendInvoices}\n- Can Modify Prices: ${authUser.permissions.canModifyPrices}\n- Can Create Renewals: ${authUser.permissions.canCreateRenewals}
 - CRM Access: ${authUser.permissions.canAccessCrm}`;
 
+        // The user's own partner record(s), so the model never spends a call
+        // fetching them. A failure here costs only that saving.
+        const [knowledgePrompt, partnerRecords] = await Promise.all([
+          getKnowledgePrompt(),
+          resellerContext(authUser).catch(() => ''),
+        ]);
+
         const systemMessage = {
           role: 'system',
           // Taught corrections sit after the built-in prompt and before the
           // user context, so they refine the one without displacing the other.
-          content: getSystemPrompt() + (await getKnowledgePrompt()) + userContext,
+          content: getSystemPrompt() + knowledgePrompt + userContext + partnerRecords,
         };
 
         const conversationMessages = [systemMessage, ...messages];
         const tools = convertTools();
         let iteration = 0;
         let maxIterations = 15;
+        /**
+         * What this turn read from the CRM, after the RBAC filter. Sent back
+         * with the reply so the next turn still has the record ids — the
+         * conversation holds reply text only, not tool results.
+         */
+        const lookups: Array<{ name: string; args: string; result: unknown }> = [];
 
         while (maxIterations > 0) {
           maxIterations--;
@@ -462,7 +483,10 @@ export async function POST(request: NextRequest) {
               ok: true,
               durationMs: Date.now() - requestStart,
             });
-            sendEvent('done', { content: assistantMessage.content || '' });
+            sendEvent('done', {
+              content: stripLookupMemo(assistantMessage.content || ''),
+              memo: buildLookupMemo(lookups),
+            });
             controller.close();
             return;
           }
@@ -523,7 +547,11 @@ export async function POST(request: NextRequest) {
               }
 
               try {
-                result = await executeZohoTool(toolCall.function.name, args);
+                // lookup_customer is the portal's own tool: several searches
+                // run together, scoped to the caller inside lookupCustomer.
+                result = toolName === 'lookup_customer'
+                  ? await lookupCustomer(authUser, args)
+                  : await executeZohoTool(toolCall.function.name, args);
 
                 const resultStr = JSON.stringify(result);
                 log('info', 'tool', `${toolCall.function.name} success`, {
@@ -559,6 +587,10 @@ export async function POST(request: NextRequest) {
               // would have returned every record unscoped.
               if (!isAdmin(authUser)) {
                 result = await filterResultsForRBAC(authUser, toolCall.function.name, args, result);
+              }
+
+              if (!failure && MEMO_TOOLS.has(toolName)) {
+                lookups.push({ name: toolName, args: argsText, result });
               }
 
               return {

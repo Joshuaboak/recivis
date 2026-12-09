@@ -15,6 +15,26 @@ interface LineItemFormProps {
   disabled?: boolean;
 }
 
+/**
+ * The message a submitted line sends to the assistant.
+ *
+ * Always the values in the fields, edited or not. An untouched price used to
+ * go back as "Price: default", which the assistant read as the catalogue price
+ * and so billed list price over a PO price the form had been pre-filled with.
+ */
+export function lineItemMessage(
+  values: { quantity: number; startDate: string; endDate: string; price: string },
+  prefilledPrice: string
+): string {
+  return [
+    `Quantity: ${values.quantity}`,
+    `Start date: ${values.startDate}`,
+    `End date: ${values.endDate}`,
+    // A price field cleared by mistake falls back to what the form opened with.
+    `Price: ${values.price.trim() || prefilledPrice}`,
+  ].join('\n');
+}
+
 export default function LineItemForm({ defaults, onSubmit, disabled }: LineItemFormProps) {
   const [quantity, setQuantity] = useState(defaults.quantity);
   const [startDate, setStartDate] = useState(defaults.startDate);
@@ -26,16 +46,7 @@ export default function LineItemForm({ defaults, onSubmit, disabled }: LineItemF
   if (dismissed) return null;
 
   const handleSubmit = () => {
-    const parts: string[] = [];
-    parts.push(`Quantity: ${quantity}`);
-    parts.push(`Start date: ${startDate}`);
-    parts.push(`End date: ${endDate}`);
-    if (price !== defaults.price) {
-      parts.push(`Custom price: ${price}`);
-    } else {
-      parts.push(`Price: default`);
-    }
-    onSubmit(parts.join('\n'));
+    onSubmit(lineItemMessage({ quantity, startDate, endDate, price }, defaults.price));
     setSubmitted(true);
   };
 

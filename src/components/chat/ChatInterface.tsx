@@ -325,6 +325,12 @@ export default function ChatInterface({ initialMessage, placeholder, quickAction
               content: event.content,
               isStreaming: false,
               trace,
+              // What the turn read from the CRM rides along in what the model
+              // is sent next time, so it has the record ids without searching
+              // again. Never shown.
+              ...(typeof event.memo === 'string' && event.memo
+                ? { apiContent: `${event.content}\n\n${event.memo}` }
+                : {}),
               ...(poAttachment ? { poAttachment } : {}),
             });
             setStatusMessage('');
