@@ -160,12 +160,12 @@ export default function CreateEvaluationModal({
             )}
           </div>
 
-          {/* Length */}
-          <div>
-            <label className="text-[10px] uppercase font-bold text-text-muted tracking-wider flex items-center gap-1.5 mb-1.5">
-              <Calendar size={11} /> Length
-            </label>
-            {canExtend ? (
+          {/* Length — only for partners who may extend; everyone else gets 30 days */}
+          {canExtend && (
+            <div>
+              <label className="text-[10px] uppercase font-bold text-text-muted tracking-wider flex items-center gap-1.5 mb-1.5">
+                <Calendar size={11} /> Length
+              </label>
               <div className="flex gap-2">
                 {EVAL_DAYS.map(d => (
                   <button
@@ -182,13 +182,8 @@ export default function CreateEvaluationModal({
                   </button>
                 ))}
               </div>
-            ) : (
-              <>
-                <p className="text-sm text-text-primary">30 days</p>
-                <p className="text-[10px] text-text-muted mt-1">Contact admin for longer evaluations.</p>
-              </>
-            )}
-          </div>
+            </div>
+          )}
 
           {/* Error */}
           <AnimatePresence>
