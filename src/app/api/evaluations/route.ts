@@ -1,19 +1,30 @@
 /**
- * POST /api/evaluations — Create an evaluation licence in Zoho CRM.
+ * POST /api/evaluations — Create an evaluation licence for an account.
+ *
+ * The licence is made by the CRM function `createevaluationlicensesforaccount`,
+ * the same one the Asset Hub in Zoho uses. It owns which products an evaluation
+ * is made of (Civil Site Design Plus is two licences), creates the keys on the
+ * licensing server and sends no email: the partner sends the key afterwards
+ * from the licence's own Send Key buttons.
  *
  * Flow:
- * 1. Validate permissions (canCreateEvaluations, maxEvaluationsPerAccount)
- * 2. Create a placeholder asset in Zoho (Assets1 module)
- * 3. Call qlminterfacemasspushkeydetails to generate the real licence
- * 4. Return the created asset ID
+ * 1. Validate permissions (canCreateEvaluations, canExtendEvaluations,
+ *    maxEvaluationsPerAccount) and that the account belongs to the caller
+ * 2. Run the function and report what it said
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, isAdmin } from '@/lib/api-auth';
 import { requirePartnerScope } from '@/lib/record-access';
-import { executeZohoTool, parseMcpResult, callMcpTool } from '@/lib/zoho';
+import { parseMcpResult, callMcpTool, searchAllPages } from '@/lib/zoho';
 import { log } from '@/lib/logger';
-import { callZohoFunction } from '@/lib/zoho-functions';
+import { callZohoFunction, functionOutput } from '@/lib/zoho-functions';
+
+/** The products the function has an evaluation for, by the name it expects. */
+const EVALUATION_PRODUCTS = ['Civil Site Design', 'Civil Site Design Plus', 'Stringer', 'Corridor EZ'];
+
+/** The lengths the function accepts. Anything past the first needs canExtendEvaluations. */
+const EVALUATION_DAYS = [30, 60, 90, 120];
 
 export async function POST(request: NextRequest) {
   const authResult = await requireAuth(request);
@@ -32,24 +43,19 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { accountId, productId, quantity, endDate } = body;
+    const { accountId, product } = body;
+    const days = body.days === undefined ? 30 : Number(body.days);
 
-    if (!accountId || !productId || !quantity || !endDate) {
-      return NextResponse.json({ error: 'accountId, productId, quantity, and endDate are required' }, { status: 400 });
+    if (!accountId || !EVALUATION_PRODUCTS.includes(product)) {
+      return NextResponse.json({ error: 'accountId and a valid product are required' }, { status: 400 });
     }
 
-    // Validate end date — non-extend users cannot go beyond 30 days
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const end = new Date(endDate);
-    const daysDiff = Math.ceil((end.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    if (!EVALUATION_DAYS.includes(days)) {
+      return NextResponse.json({ error: 'An evaluation can run for 30, 60, 90 or 120 days' }, { status: 400 });
+    }
 
-    if (daysDiff > 30 && !user.permissions.canExtendEvaluations) {
+    if (days > 30 && !user.permissions.canExtendEvaluations) {
       return NextResponse.json({ error: 'You do not have permission to extend evaluations beyond 30 days' }, { status: 403 });
-    }
-
-    if (daysDiff < 1) {
-      return NextResponse.json({ error: 'End date must be in the future' }, { status: 400 });
     }
 
     // Validate account ownership for non-admin users
@@ -68,23 +74,10 @@ export async function POST(request: NextRequest) {
     // Check max evaluations per account (if not unlimited)
     const maxEvals = user.permissions.maxEvaluationsPerAccount;
     if (maxEvals !== -1) {
-      // Count existing evaluation assets for this account
-      const existingResult = await callMcpTool('ZohoCRM_getRelatedRecords', {
-        path_variables: {
-          parentRecordModule: 'Accounts',
-          parentRecord: accountId,
-          relatedList: 'Assets',
-        },
-        query_params: {
-          fields: 'id,Evaluation_License',
-          page: 1,
-          per_page: 200,
-        },
-      });
-      const existingParsed = parseMcpResult(existingResult);
-      const evalCount = (existingParsed.data as Record<string, unknown>[])?.filter(
-        (a: Record<string, unknown>) => a.Evaluation_License === true
-      ).length ?? 0;
+      // Searched by Account, not read off the related list: that list is hidden
+      // on the Accounts layout and the CRM rejects a hidden list as invalid.
+      const existing = await searchAllPages('Assets1', `(Account:equals:${accountId})`, 'id,Evaluation_License');
+      const evalCount = existing.filter(a => a.Evaluation_License === true).length;
 
       if (evalCount >= maxEvals) {
         return NextResponse.json({
@@ -98,73 +91,43 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Format dates for Zoho (YYYY-MM-DD)
-    const todayStr = today.toISOString().slice(0, 10);
-    const endStr = end.toISOString().slice(0, 10);
-
-    // Step 1: Create placeholder asset in Zoho
-    // Field names: Name (not Asset_Name), Renewal_Date (not End_Date)
-    const assetData = {
-      Name: 'placeholder',
-      Account: { id: accountId },
-      Product: { id: productId },
-      Serial_Key: String(Date.now()),
-      Quantity: Number(quantity),
-      Status: 'Active',
-      Start_Date: todayStr,
-      Renewal_Date: endStr,
-    };
-
-    const createResult = await executeZohoTool('create_records', {
-      module: 'Assets1',
-      records: [assetData],
-      trigger: [],
+    const result = await callZohoFunction('createevaluationlicensesforaccount', {
+      accountID: accountId,
+      evaluationProduct: product,
+      daysToExpire: days,
     });
 
-    const createParsed = parseMcpResult(createResult);
-    const created = (createParsed.data as Record<string, unknown>[])?.[0];
+    // The function answers in a sentence: "SUCCESS - Created <key>...", a note
+    // that the licence server is slow and the key is still on its way, a
+    // WARNING when only one of two licences was made, or "ERROR - <why>". A call
+    // that never reached the function has no output, only Zoho's own code.
+    const hasOutput = typeof result?.details?.output === 'string';
+    const output = hasOutput ? functionOutput(result) : '';
 
-    if (!created || created.code !== 'SUCCESS') {
-      const errorDetail = JSON.stringify(createParsed.data).slice(0, 500);
-      log('error', 'api', 'Evaluation asset creation failed', { data: errorDetail });
-      const msg = (created?.message as string) || errorDetail || 'Failed to create evaluation asset in Zoho';
-      return NextResponse.json({ error: msg }, { status: 500 });
-    }
-
-    const placeholderAssetId = (created.details as Record<string, unknown>)?.id as string;
-    log('info', 'api', 'Placeholder evaluation asset created', { id: placeholderAssetId, by: user.email });
-
-    // Wait for Zoho to fully commit the record before calling the Deluge function
-    await new Promise(resolve => setTimeout(resolve, 2000));
-
-    // Step 2: Call QLM function to generate the real licence
-    log('info', 'api', 'Calling QLM function', { assetID: placeholderAssetId });
-
-    const qlmResult = await callZohoFunction('qlminterfacemasspushkeydetails', {
-      assetID: placeholderAssetId,
-    });
-
-    log('info', 'api', 'QLM evaluation licence generated', {
-      placeholderId: placeholderAssetId,
-      result: JSON.stringify(qlmResult).slice(0, 300),
+    log('info', 'api', 'Evaluation function returned', {
+      accountId,
+      product,
+      days,
       by: user.email,
+      result: (output || JSON.stringify(result)).slice(0, 300),
     });
 
-    // The QLM function deletes the placeholder and creates the real asset
-    // Extract the new asset ID from the result if available
-    let finalAssetId = placeholderAssetId;
-    const qlmOutput = qlmResult?.details?.output;
-    if (typeof qlmOutput === 'string') {
-      try {
-        const parsed = JSON.parse(qlmOutput);
-        if (parsed?.assetId) finalAssetId = parsed.assetId;
-        else if (parsed?.id) finalAssetId = parsed.id;
-      } catch {
-        // QLM output may not be JSON — that's OK
-      }
+    if (!hasOutput) {
+      return NextResponse.json(
+        { error: 'The evaluation could not be created because the licence function did not run. Contact CSA.' },
+        { status: 502 }
+      );
     }
 
-    return NextResponse.json({ success: true, id: finalAssetId });
+    if (output.startsWith('ERROR')) {
+      return NextResponse.json({ error: output.replace(/^ERROR\s*-\s*/, '') }, { status: 502 });
+    }
+
+    return NextResponse.json({
+      success: true,
+      message: output.replace(/^(SUCCESS|WARNING)\s*-\s*/, ''),
+      partial: output.startsWith('WARNING'),
+    });
   } catch (error) {
     log('error', 'api', 'Evaluation creation failed', {
       error: error instanceof Error ? error.message : String(error),

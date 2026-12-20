@@ -23,7 +23,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, isAdmin, type AuthUser } from '@/lib/api-auth';
 import { requirePartnerScope } from '@/lib/record-access';
-import { executeZohoTool, parseMcpResult, callMcpTool } from '@/lib/zoho';
+import { executeZohoTool, parseMcpResult, callMcpTool, searchAllPages } from '@/lib/zoho';
 import { log } from '@/lib/logger';
 import { callZohoFunction, functionOutput } from '@/lib/zoho-functions';
 import { cacheGet, cacheSet } from '@/lib/cache';
@@ -443,21 +443,12 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** The assets on an account, newest first. */
 async function accountAssets(accountId: string): Promise<Record<string, unknown>[]> {
-  try {
-    const result = await callMcpTool('ZohoCRM_getRelatedRecords', {
-      path_variables: { parentRecordModule: 'Accounts', parentRecord: accountId, relatedList: 'Assets' },
-      query_params: { fields: 'id,Name,Serial_Key,Created_Time', page: 1, per_page: 200 },
-    });
-    return (parseMcpResult(result).data as Record<string, unknown>[])
-      .filter(a => a?.id)
-      .sort((a, b) => String(b.Created_Time || '').localeCompare(String(a.Created_Time || '')));
-  } catch (error) {
-    log('error', 'api', 'Could not list account assets for subscription reconciliation', {
-      accountId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return [];
-  }
+  // Searched by Account, not read off the related list: that list is hidden on
+  // the Accounts layout and the CRM rejects a hidden list as invalid.
+  const assets = await searchAllPages('Assets1', `(Account:equals:${accountId})`, 'id,Name,Serial_Key,Created_Time');
+  return assets
+    .filter(a => a?.id)
+    .sort((a, b) => String(b.Created_Time || '').localeCompare(String(a.Created_Time || '')));
 }
 
 /** Every asset id currently on an account. */

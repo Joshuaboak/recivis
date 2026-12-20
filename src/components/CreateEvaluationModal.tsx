@@ -1,9 +1,10 @@
 /**
  * CreateEvaluationModal — Create an evaluation licence for an account/prospect.
  *
- * Evaluation SKUs follow a fixed pattern: {PRODUCT}-SU-CB-EVA-1YR-SUB-WW
- * The user only selects the product (CSD, CSP, STR, CEZ), then sets
- * quantity (default 1) and end date (default today + 30 days).
+ * The user picks the product and, if they may extend evaluations, how long it
+ * runs. The CRM decides which licences that product's evaluation is made of
+ * (Civil Site Design Plus is two) and creates them; no email is sent, so the
+ * result says to send the key from the licence afterwards.
  *
  * Permission-gated: canCreateEvaluations, canExtendEvaluations (for > 30 days).
  */
@@ -12,16 +13,17 @@
 
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Loader2, Calendar, Hash, Beaker } from 'lucide-react';
+import { X, Loader2, Calendar, Beaker, CheckCircle2 } from 'lucide-react';
 
 interface CreateEvaluationModalProps {
   accountId: string;
   accountName: string;
   canExtend: boolean;
-  onSuccess: (assetId: string) => void;
+  onSuccess: () => void;
   onClose: () => void;
 }
 
+// Names are the ones the CRM function expects.
 const EVAL_PRODUCTS = [
   { code: 'CSD', label: 'Civil Site Design' },
   { code: 'CSP', label: 'Civil Site Design Plus' },
@@ -29,20 +31,7 @@ const EVAL_PRODUCTS = [
   { code: 'CEZ', label: 'Corridor EZ' },
 ];
 
-function buildEvalSku(productCode: string): string {
-  if (productCode === 'CSP') return 'CSP-26-SU-CB-EVA-1YR-SUB-WW';
-  return `${productCode}-SU-CB-EVA-1YR-SUB-WW`;
-}
-
-function getDefaultEndDate(): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 30);
-  return d.toISOString().slice(0, 10);
-}
-
-function getTodayStr(): string {
-  return new Date().toISOString().slice(0, 10);
-}
+const EVAL_DAYS = [30, 60, 90, 120];
 
 export default function CreateEvaluationModal({
   accountId,
@@ -51,59 +40,24 @@ export default function CreateEvaluationModal({
   onSuccess,
   onClose,
 }: CreateEvaluationModalProps) {
-  const [selectedCode, setSelectedCode] = useState('');
-  const [resolvedProduct, setResolvedProduct] = useState<{ id: string; name: string; sku: string } | null>(null);
-  const [resolving, setResolving] = useState(false);
-  const [quantity, setQuantity] = useState(1);
-  const [endDate, setEndDate] = useState(getDefaultEndDate());
+  const [product, setProduct] = useState('');
+  const [days, setDays] = useState(30);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+  const [created, setCreated] = useState<{ message: string; partial: boolean } | null>(null);
 
-  const maxEndDate = canExtend ? '' : getDefaultEndDate();
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const endDateObj = new Date(endDate);
-  const daysDiff = Math.ceil((endDateObj.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+  // Once something has been created the parent has to reload, however the
+  // dialog is dismissed.
+  const close = created ? onSuccess : onClose;
 
   useEffect(() => {
-    const handleEsc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const handleEsc = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('keydown', handleEsc);
     return () => document.removeEventListener('keydown', handleEsc);
-  }, [onClose]);
-
-  // Resolve SKU to Zoho product when product code changes
-  useEffect(() => {
-    if (!selectedCode) {
-      setResolvedProduct(null);
-      return;
-    }
-
-    setResolving(true);
-    setError('');
-    const sku = buildEvalSku(selectedCode);
-
-    fetch(`/api/products?sku=${encodeURIComponent(sku)}`)
-      .then(res => res.json())
-      .then(data => {
-        const products = data.products || [];
-        if (products.length > 0) {
-          const p = products[0];
-          setResolvedProduct({ id: p.id, name: p.Product_Name || p.Product_Code, sku });
-        } else {
-          setResolvedProduct(null);
-          setError(`No product found for SKU: ${sku}`);
-        }
-        setResolving(false);
-      })
-      .catch(() => {
-        setError('Failed to look up product');
-        setResolving(false);
-      });
-  }, [selectedCode]);
+  }, [close]);
 
   const handleCreate = async () => {
-    if (!resolvedProduct) return;
+    if (!product) return;
     setCreating(true);
     setError('');
 
@@ -111,12 +65,7 @@ export default function CreateEvaluationModal({
       const res = await fetch('/api/evaluations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountId,
-          productId: resolvedProduct.id,
-          quantity,
-          endDate,
-        }),
+        body: JSON.stringify({ accountId, product, days }),
       });
 
       const data = await res.json();
@@ -126,7 +75,8 @@ export default function CreateEvaluationModal({
         return;
       }
 
-      onSuccess(data.id);
+      setCreated({ message: data.message || 'Evaluation created.', partial: data.partial === true });
+      setCreating(false);
     } catch {
       setError('Failed to create evaluation');
       setCreating(false);
@@ -137,7 +87,7 @@ export default function CreateEvaluationModal({
     // The overlay scrolls and the panel is capped, so a short viewport can still
     // reach Create at the bottom of the form.
     <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto py-8">
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={close} />
       <motion.div
         initial={{ opacity: 0, scale: 0.95, y: 20 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -150,11 +100,34 @@ export default function CreateEvaluationModal({
             <Beaker size={18} className="text-success" />
             <h2 className="text-base font-bold text-text-primary">Create Evaluation</h2>
           </div>
-          <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-surface-raised transition-colors cursor-pointer">
+          <button onClick={close} className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-surface-raised transition-colors cursor-pointer">
             <X size={16} className="text-text-muted" />
           </button>
         </div>
 
+        {created ? (
+          <>
+            <div className="px-5 py-6 space-y-3">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 size={18} className={`mt-0.5 shrink-0 ${created.partial ? 'text-warning' : 'text-success'}`} />
+                <p className="text-sm text-text-primary">{created.message}</p>
+              </div>
+              <p className="text-xs text-text-muted">
+                The licence can take a minute to show in the Evaluations list. To email the key, open the
+                licence there and use Send Key.
+              </p>
+            </div>
+            <div className="flex items-center justify-end px-5 py-4 border-t border-border-subtle">
+              <button
+                onClick={onSuccess}
+                className="px-4 py-2 text-xs font-semibold text-white bg-success border border-success/50 rounded-xl hover:bg-success/90 transition-colors cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
         <div className="px-5 py-4 space-y-4">
           {/* Account */}
           <div>
@@ -170,9 +143,9 @@ export default function CreateEvaluationModal({
                 <button
                   key={p.code}
                   type="button"
-                  onClick={() => setSelectedCode(p.code)}
+                  onClick={() => setProduct(p.label)}
                   className={`px-3 py-2.5 text-xs font-semibold rounded-xl border transition-all cursor-pointer text-left ${
-                    selectedCode === p.code
+                    product === p.label
                       ? 'bg-success/15 border-success/40 text-success ring-1 ring-success/20'
                       : 'bg-surface border-border-subtle text-text-secondary hover:border-border hover:bg-surface-raised'
                   }`}
@@ -182,47 +155,38 @@ export default function CreateEvaluationModal({
                 </button>
               ))}
             </div>
-            {resolving && (
-              <div className="flex items-center gap-2 mt-2 text-xs text-text-muted">
-                <Loader2 size={12} className="animate-spin" /> Looking up product...
+            {product === 'Civil Site Design Plus' && (
+              <p className="mt-2 text-[11px] text-text-muted">Creates two licences: the software key and the AI Enablement key.</p>
+            )}
+          </div>
+
+          {/* Length */}
+          <div>
+            <label className="text-[10px] uppercase font-bold text-text-muted tracking-wider flex items-center gap-1.5 mb-1.5">
+              <Calendar size={11} /> Length
+            </label>
+            {canExtend ? (
+              <div className="flex gap-2">
+                {EVAL_DAYS.map(d => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setDays(d)}
+                    className={`px-3 py-2 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${
+                      days === d
+                        ? 'bg-success/15 border-success/40 text-success ring-1 ring-success/20'
+                        : 'bg-surface border-border-subtle text-text-secondary hover:border-border hover:bg-surface-raised'
+                    }`}
+                  >
+                    {d} days
+                  </button>
+                ))}
               </div>
-            )}
-            {resolvedProduct && !resolving && (
-              <p className="mt-2 text-[11px] text-text-muted font-mono">{resolvedProduct.sku}</p>
-            )}
-          </div>
-
-          {/* Quantity */}
-          <div>
-            <label className="text-[10px] uppercase font-bold text-text-muted tracking-wider flex items-center gap-1.5 mb-1.5">
-              <Hash size={11} /> Quantity
-            </label>
-            <input
-              type="number"
-              min={1}
-              max={99}
-              value={quantity}
-              onChange={e => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
-              className="w-24 bg-csa-dark border border-border-subtle px-3 py-2 text-sm text-text-primary rounded-lg"
-            />
-          </div>
-
-          {/* End Date */}
-          <div>
-            <label className="text-[10px] uppercase font-bold text-text-muted tracking-wider flex items-center gap-1.5 mb-1.5">
-              <Calendar size={11} /> End Date
-              <span className="text-text-muted font-normal normal-case">({daysDiff} days)</span>
-            </label>
-            <input
-              type="date"
-              min={getTodayStr()}
-              max={maxEndDate || undefined}
-              value={endDate}
-              onChange={e => setEndDate(e.target.value)}
-              className="w-48 bg-csa-dark border border-border-subtle px-3 py-2 text-sm text-text-primary rounded-lg"
-            />
-            {!canExtend && (
-              <p className="text-[10px] text-text-muted mt-1">Maximum 30 days. Contact admin for longer evaluations.</p>
+            ) : (
+              <>
+                <p className="text-sm text-text-primary">30 days</p>
+                <p className="text-[10px] text-text-muted mt-1">Contact admin for longer evaluations.</p>
+              </>
             )}
           </div>
 
@@ -246,13 +210,15 @@ export default function CreateEvaluationModal({
           </button>
           <button
             onClick={handleCreate}
-            disabled={creating || !resolvedProduct || resolving}
+            disabled={creating || !product}
             className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-success border border-success/50 rounded-xl hover:bg-success/90 transition-colors cursor-pointer disabled:opacity-50"
           >
             {creating ? <Loader2 size={14} className="animate-spin" /> : <Beaker size={14} />}
             {creating ? 'Creating...' : 'Create Evaluation'}
           </button>
         </div>
+          </>
+        )}
       </motion.div>
     </div>
   );

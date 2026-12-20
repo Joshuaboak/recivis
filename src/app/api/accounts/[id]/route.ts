@@ -10,7 +10,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { executeZohoTool, parseMcpResult } from '@/lib/zoho';
+import { executeZohoTool, parseMcpResult, searchAllPages } from '@/lib/zoho';
 import { log } from '@/lib/logger';
 import { isDemoSession } from '@/lib/demo/guard';
 import { demoAccountDetail } from '@/lib/demo/fixtures';
@@ -49,12 +49,13 @@ export async function GET(
         related_list: 'Contacts',
         fields: 'Full_Name,First_Name,Last_Name,Email,Phone,Title,Record_Status__s',
       }),
-      executeZohoTool('get_related_records', {
-        parent_module: 'Accounts',
-        parent_id: id,
-        related_list: 'Assets',
-        fields: 'Name,Product,Product_Code,Tag,Last_Renewal_Transaction,Status,Start_Date,Renewal_Date,Quantity,Serial_Key,Reseller,Upgraded_To_Key,Upgraded_From_Key,Renewal_Invoice_Generated,Not_Renewing_Asset,Revoked,Revoked_Reason,Evaluation_License,Educational_License,Record_Status__s',
-      }),
+      // Searched by Account, not read off the related list: that list is hidden
+      // on the Accounts layout and the CRM rejects a hidden list as invalid.
+      searchAllPages(
+        'Assets1',
+        `(Account:equals:${id})`,
+        'Name,Product,Product_Code,Tag,Last_Renewal_Transaction,Status,Start_Date,Renewal_Date,Quantity,Serial_Key,Reseller,Upgraded_To_Key,Upgraded_From_Key,Renewal_Invoice_Generated,Not_Renewing_Asset,Revoked,Revoked_Reason,Evaluation_License,Educational_License,Record_Status__s'
+      ),
       executeZohoTool('get_related_records', {
         parent_module: 'Accounts',
         parent_id: id,
@@ -93,7 +94,7 @@ export async function GET(
     const contacts = parseResult(contactsResult).filter(
       (c: Record<string, unknown>) => c.Record_Status__s !== 'Trash'
     );
-    const allAssets = parseResult(assetsResult).filter(
+    const allAssets = assetsResult.filter(
       (a: Record<string, unknown>) =>
         a.Record_Status__s !== 'Trash' && !a.Upgraded_To_Key
     );
